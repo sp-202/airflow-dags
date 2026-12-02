@@ -26,6 +26,8 @@ with DAG(
         namespace='default',
         application_file="random_delta_manifest.yaml",
         params={
-            's3_endpoint': 'http://minio.default.svc.cluster.local:9000'
+            's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
+            'min_executors': 1,
+            'max_executors': 1,
         }
     )

@@ -20,5 +20,7 @@ with DAG(
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': 'spark-smoke-test',
             'application_file_s3': 's3a://dags/tests/spark_smoke_test.py',
+            'min_executors': 1,
+            'max_executors': 1,
         },
     )

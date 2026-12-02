@@ -29,6 +29,8 @@ with DAG(
         params={
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': "spark-dri-sales-customer-wise",
-            'application_file_s3': 's3a://dags/scripts/dri_sales_customer_wise.py'
+            'application_file_s3': 's3a://dags/scripts/dri_sales_customer_wise.py',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )

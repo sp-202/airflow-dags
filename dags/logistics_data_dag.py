@@ -31,6 +31,8 @@ with DAG(
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': 'spark-logistics-incremental-data',
             'application_file_s3': 's3a://dags/scripts/logistics_data.py',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )
 
@@ -45,6 +47,8 @@ with DAG(
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': 'spark-logistics-open-trip-data',
             'application_file_s3': 's3a://dags/scripts/logistics_live_data.py',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )
 
@@ -59,6 +63,8 @@ with DAG(
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': 'spark-logistics-vehicle-master-data',
             'application_file_s3': 's3a://dags/scripts/logistics_vehicle_data.py',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )
 

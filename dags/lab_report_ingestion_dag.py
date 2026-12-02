@@ -27,6 +27,8 @@ with DAG(
         params={
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': "spark-lab-report",
-            'application_file_s3': 's3a://dags/scripts/ingest_lab_report_data.py'
+            'application_file_s3': 's3a://dags/scripts/ingest_lab_report_data.py',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )

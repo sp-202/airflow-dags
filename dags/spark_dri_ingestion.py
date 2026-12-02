@@ -26,6 +26,8 @@ with DAG(
         namespace='default',
         application_file="spark_dri_ingestion_manifest.yaml",
         params={
-            's3_endpoint': 'http://minio.default.svc.cluster.local:9000'
+            's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )

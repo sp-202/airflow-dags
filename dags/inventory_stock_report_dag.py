@@ -29,6 +29,13 @@ with DAG(
         params={
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': "spark-inventory-item-stock-v1",
-            'application_file_s3': 's3a://dags/scripts/inventory_price_stock_medallion.py'
+            'application_file_s3': 's3a://dags/scripts/inventory_price_stock_medallion.py',
+            # driver collects lookup maps into Python -> OOMKilled with 1g
+            'driver_memory': '2048m',
+            'driver_memory_overhead': '1024m',
+            'executor_cores': 2,
+            'executor_memory': '6144m',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )

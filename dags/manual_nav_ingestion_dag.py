@@ -27,6 +27,8 @@ with DAG(
         params={
             's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
             'app_name': "spark-manual-nav-data",
-            'application_file_s3': 's3a://dags/scripts/ingest_manual_entry.py'
+            'application_file_s3': 's3a://dags/scripts/ingest_manual_entry.py',
+            'min_executors': 1,
+            'max_executors': 2,
         }
     )

@@ -1,3 +1,14 @@
+# Per-DAG tunables: set them in the operator's params={...}; any of them can be overridden for one run
+# by triggering with config, e.g. {"max_executors": 4, "executor_cores": 2}. Defaults below.
+# (Jinja tags sit inside YAML comments so the raw file is still valid YAML for editors/linters.)
+# {% set driver_cores      = params.get('driver_cores', 1) %}
+# {% set driver_memory     = params.get('driver_memory', '1024m') %}
+# {% set driver_overhead   = params.get('driver_memory_overhead', '512m') %}
+# {% set executor_cores    = params.get('executor_cores', 1) %}
+# {% set executor_memory   = params.get('executor_memory', '4096m') %}
+# {% set executor_overhead = params.get('executor_memory_overhead', '1536m') %}
+# {% set min_executors     = params.get('min_executors', 1) %}
+# {% set max_executors     = params.get('max_executors', 1) %}
 apiVersion: "sparkoperator.k8s.io/v1beta2"
 kind: "SparkApplication"
 metadata:
@@ -21,10 +32,33 @@ spec:
     "spark.sql.catalog.spark_catalog": "org.apache.spark.sql.delta.catalog.DeltaCatalog"
     "spark.sql.catalogImplementation": "hive"
     "spark.hadoop.hive.metastore.uris": "thrift://hive-metastore.default.svc.cluster.local:9083"
+    spark.eventLog.compress: "true"
+    # Adaptive query execution: merge small shuffle partitions to ~64MB, split skewed joins
+    spark.sql.adaptive.enabled: "true"
+    spark.sql.adaptive.coalescePartitions.enabled: "true"
+    spark.sql.adaptive.coalescePartitions.parallelismFirst: "false"
+    spark.sql.adaptive.skewJoin.enabled: "true"
+    # Dynamic allocation: request executors quickly, release idle ones after 60s
+    spark.dynamicAllocation.schedulerBacklogTimeout: "1s"
+    spark.dynamicAllocation.executorIdleTimeout: "60s"
+    # PySpark: Arrow for Spark <-> pandas conversion (falls back automatically if unsupported)
+    spark.sql.execution.arrow.pyspark.enabled: "true"
+    # Keep slow JDBC (SQL Server) reads from being mistaken for dead executors
+    spark.network.timeout: "600s"
+    spark.executor.heartbeatInterval: "30s"
 
+  # Executor scaling between min_executors and max_executors (operator enables shuffle tracking)
+  dynamicAllocation:
+    enabled: true
+    initialExecutors: {{ min_executors }}
+    minExecutors: {{ min_executors }}
+    maxExecutors: {{ max_executors }}
+
+  # Pod memory = memory (JVM heap) + memoryOverhead (Python workers, off-heap, collect() results)
   driver:
-    cores: 1
-    memory: "1024m"
+    cores: {{ driver_cores }}
+    memory: "{{ driver_memory }}"
+    memoryOverhead: "{{ driver_overhead }}"
     serviceAccount: "spark-operator-spark"
     env:
       - name: AWS_ACCESS_KEY_ID
@@ -41,9 +75,10 @@ spec:
       version: "4.0.1"
 
   executor:
-    cores: 1
-    instances: 1
-    memory: "4096m"
+    cores: {{ executor_cores }}
+    instances: {{ min_executors }}
+    memory: "{{ executor_memory }}"
+    memoryOverhead: "{{ executor_overhead }}"
     env:
       - name: AWS_ACCESS_KEY_ID
         valueFrom:
