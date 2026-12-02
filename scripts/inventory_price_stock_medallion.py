@@ -93,7 +93,7 @@ spark = SparkSession.builder \
 
 spark.conf.set("spark.sql.session.timeZone", "Africa/Lagos")   # WAT = UTC+1
 spark.conf.set("spark.sql.shuffle.partitions", "16")
-# spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
+spark.conf.set("spark.sql.autoBroadcastJoinThreshold", "-1")
 
 print(f"Connecting to {db_host} as user: {db_user} on database: {db_name}")
 
@@ -140,8 +140,16 @@ def save(df: DataFrame, full: str, files: int = 2) -> int:
     if not WRITE_TO_DELTA:
         return df.count()
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS {full.split('.')[0]}")
-    (df.coalesce(files).write.format("delta").mode("overwrite")
-       .option("overwriteSchema", "true").saveAsTable(full))
+    w = df.coalesce(files).write.format("delta").mode("overwrite")
+    # overwriteSchema only when the columns really changed: with the Hive metastore every schema overwrite
+    # makes Spark alter the table definition ("Could not alter schema ... in a Hive compatible way" warning)
+    if spark.catalog.tableExists(full):
+        old = [(f.name, f.dataType.simpleString()) for f in spark.read.table(full).schema]
+        new = [(f.name, f.dataType.simpleString()) for f in df.schema]
+        if old != new:
+            print(f"  [schema] {full}: columns changed -> overwriteSchema", flush=True)
+            w = w.option("overwriteSchema", "true")
+    w.saveAsTable(full)
     return spark.read.table(full).count()
 
 
@@ -646,9 +654,18 @@ def build_stock_open_lots() -> DataFrame:
     origin type, vendor, PO and purchase price (Cost Amount (Actual) / invoiced qty, the same rule as the price pages)."""
     o = tbl(f"{BRONZE}.stock_open_entries").drop("_run_id", "_ingested_at")
     links = tbl(f"{BRONZE}.transfer_links").select(F.col("entry_no").alias("_cur"), "from_entry_no")
-    t = o.select("entry_no", F.col("entry_no").alias("_cur"))
-    for _ in range(15):  # transfer chains are short; 15 hops is far more than needed
-        t = (t.join(links, "_cur", "left").select("entry_no", F.coalesce("from_entry_no", "_cur").alias("_cur"))).localCheckpoint()
+    # follow transfer -> transferred-from entry until no lot points at a transfer any more (max 15 hops).
+    # cache() (not localCheckpoint): if Kubernetes removes an executor, Spark can recompute cached blocks.
+    t = o.select("entry_no", F.col("entry_no").alias("_cur")).cache()
+    for hop in range(15):
+        if t.join(links, "_cur", "left_semi").limit(1).count() == 0:
+            break
+        nxt = (t.join(links, "_cur", "left")
+                .select("entry_no", F.coalesce("from_entry_no", "_cur").alias("_cur"))).cache()
+        nxt.count()
+        t.unpersist()
+        t = nxt
+    print(f"  [lots] transfer chains followed in {hop} hop(s)", flush=True)
     org = tbl(f"{BRONZE}.inbound_origin").select(
         F.col("entry_no").alias("_cur"), F.col("entry_type").alias("_ot"), F.col("posting_date").alias("origin_date"),
         F.col("document_no").alias("origin_document_no"), "vendor_no", "vendor_name")
@@ -877,7 +894,6 @@ def build_item_dept_price_change() -> DataFrame:
     """1 row per item x department (department on the receipt) for repeat-bought items: last-12m price vs the
     item's prior-12m average, bucketed. Aggregate % in Superset = SUM(value_12m) / SUM(value_12m_at_base) - 1."""
     h, item, last12, prev12 = _price_base()
-    key = F.struct("cost_amount_actual", "vendor_name")
     d = (h.filter(last12).join(item.select("item_no"), "item_no")
           .groupBy("item_no", "department")
           .agg(F.sum("invoiced_qty").alias("qty_12m"), F.sum("cost_amount_actual").alias("value_12m"),
