@@ -44,7 +44,9 @@ for suffix, cron in SCHEDULES.items():
         trigger_dri_sales_customer_wise_ingestion = trigger(
             'trigger_dri_sales_customer_wise', 'spark-dri-sales-customer-wise'
         )
-        trigger_inventory_item_stock_pipeline = trigger('trigger_inventory_item_stock_ingest','spark-inventory-item-stock-v1')
+        trigger_inventory_item_stock_pipeline = trigger(
+            'trigger_inventory_item_stock_ingest', 'spark-inventory-item-stock-pipeline'
+        )
 
         trigger_nav_raw >> trigger_dri >> [trigger_manual_nav_data, trigger_dri_sales_customer_wise_ingestion] >> trigger_inventory_item_stock_pipeline
 
