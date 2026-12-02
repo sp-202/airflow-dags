@@ -45,7 +45,7 @@ import sys
 import time
 import datetime
 from zoneinfo import ZoneInfo
-from pyspark.sql import DataFrame, SparkSession, Window
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 # -----------------------------------------------------------------------------
@@ -112,6 +112,15 @@ RUN = {"as_of": datetime.datetime.now(ZoneInfo("Africa/Lagos")).date().isoformat
 def today():
     """The run's as-of date (Lagos) as a Spark date; used instead of current_date() everywhere."""
     return F.to_date(F.lit(RUN["as_of"]))
+
+
+def sdiv(a, b):
+    """Safe division for ANSI mode: NULL when the divisor is 0 or NULL, never a DIVIDE_BY_ZERO error.
+    Every column division in this job goes through here (divisions by a fixed number like / 12 do not need it).
+    NULL is what the formulas expect for 'no quantity / no base price', e.g. unit price of an uninvoiced receipt."""
+    a = a if isinstance(a, Column) else F.lit(a)
+    b = b if isinstance(b, Column) else F.lit(b)
+    return F.try_divide(a, b)
 
 
 # -----------------------------------------------------------------------------
@@ -399,15 +408,15 @@ def build_price_history() -> DataFrame:
          .withColumn("is_reversed", F.col("is_reversed") == 1)
          .withColumn("is_return", (F.col("quantity") < 0) & ~F.col("is_correction"))
          # unit price = ILE Cost Amount (Actual) / Invoiced Qty  (actual cost incl. freight & other item charges)
-         .withColumn("unit_price", F.when(F.col("invoiced_qty") != 0, F.col("cost_amount_actual") / F.col("invoiced_qty")))
+         .withColumn("unit_price", F.when(F.col("invoiced_qty") != 0, sdiv(F.col("cost_amount_actual"), F.col("invoiced_qty"))))
          .withColumn("invoice_unit_price", F.when(F.col("invoiced_qty") != 0,
-                                                  F.col("invoice_cost_actual") / F.col("invoiced_qty")))
+                                                  sdiv(F.col("invoice_cost_actual"), F.col("invoiced_qty"))))
          .withColumn("charge_pct_of_price", F.when(F.col("invoice_cost_actual") > 0,
-                                                   100 * F.col("charge_cost") / F.col("invoice_cost_actual"))))
+                                                   sdiv(100 * F.col("charge_cost"), F.col("invoice_cost_actual")))))
     # freight / item charges are posted weeks after the invoice: if this vendor's receipts of the item normally carry
     # charges (> 2% of invoice value) and a receipt of the last 120 days has none yet, its cost is not complete.
     wv = Window.partitionBy("item_no", "vendor_no")
-    r = (r.withColumn("_vendor_charge_ratio", F.sum("charge_cost").over(wv) / F.sum("invoice_cost_actual").over(wv))
+    r = (r.withColumn("_vendor_charge_ratio", sdiv(F.sum("charge_cost").over(wv), F.sum("invoice_cost_actual").over(wv)))
           .withColumn("receipt_status",
                       F.when(F.col("is_correction"), "Undo entry")
                        .when(F.col("is_reversed"), "Reversed (undo receipt)")
@@ -418,7 +427,7 @@ def build_price_history() -> DataFrame:
                        .otherwise("Received"))
           .drop("_vendor_charge_ratio")
          .withColumn("po_unit_price_base", F.when(F.col("purch_qty_per_uom") > 0,
-                                                  F.col("po_unit_cost") / F.col("purch_qty_per_uom")))
+                                                  sdiv(F.col("po_unit_cost"), F.col("purch_qty_per_uom"))))
          .withColumn("flag_placeholder_price", (F.col("receipt_status") == "Received") & (F.coalesce(F.col("unit_price"), F.lit(0)) <= 1))
          .withColumn("flag_not_fully_invoiced", F.col("invoiced_qty") < F.col("quantity"))
          .withColumn("price_valid", (F.col("receipt_status") == "Received") & (F.col("unit_price") > 1))
@@ -439,11 +448,11 @@ def build_price_history() -> DataFrame:
           .withColumn("latest_unit_price_item", F.last("unit_price").over(w_item_all))
           .withColumn("purchase_seq_item", F.row_number().over(w_item))
           .withColumn("purchase_seq_vendor", F.row_number().over(w_iv)))
-    pct = lambda a, b: F.when(F.col(b) > 0, 100 * (F.col(a) - F.col(b)) / F.col(b))  # noqa: E731
+    pct = lambda a, b: F.when(F.col(b) > 0, sdiv(100 * (F.col(a) - F.col(b)), F.col(b)))  # noqa: E731
     v = (v.withColumn("price_change_vs_prev_pct", pct("unit_price", "prev_unit_price_item"))
           .withColumn("price_change_vs_vendor_prev_pct", pct("unit_price", "prev_unit_price_vendor"))
           .withColumn("price_index_vs_first", F.when(F.col("first_unit_price_item") > 0,
-                                                     100 * F.col("unit_price") / F.col("first_unit_price_item")))
+                                                     sdiv(100 * F.col("unit_price"), F.col("first_unit_price_item"))))
           .withColumn("days_since_vendor_prev", F.datediff("posting_date", "prev_date_vendor"))
           .withColumn("price_movement", F.when(F.col("prev_unit_price_vendor").isNull(), "First purchase from vendor")
                       .when(F.col("price_change_vs_vendor_prev_pct") > 5, "Increase (>5%)")
@@ -481,19 +490,17 @@ def build_vendor_summary() -> DataFrame:
                F.sum(F.when(last12, F.col("invoiced_qty"))).alias("qty_last_12m"),
                F.sum(F.when(prev12, F.col("cost_amount_actual"))).alias("value_prev_12m"),
                F.sum(F.when(prev12, F.col("invoiced_qty"))).alias("qty_prev_12m"))
-          .withColumn("wavg_unit_price", F.col("total_value") / F.col("total_qty"))
-          .withColumn("wavg_price_last_12m", F.col("value_last_12m") / F.col("qty_last_12m"))
-          .withColumn("wavg_price_prev_12m", F.col("value_prev_12m") / F.col("qty_prev_12m"))
-          .withColumn("price_yoy_pct", 100 * (F.col("wavg_price_last_12m") - F.col("wavg_price_prev_12m"))
-                      / F.col("wavg_price_prev_12m"))
-          .withColumn("price_change_pct", 100 * (F.col("last_unit_price") - F.col("first_unit_price"))
-                      / F.col("first_unit_price"))
+          .withColumn("wavg_unit_price", sdiv(F.col("total_value"), F.col("total_qty")))
+          .withColumn("wavg_price_last_12m", sdiv(F.col("value_last_12m"), F.col("qty_last_12m")))
+          .withColumn("wavg_price_prev_12m", sdiv(F.col("value_prev_12m"), F.col("qty_prev_12m")))
+          .withColumn("price_yoy_pct", sdiv(100 * (F.col("wavg_price_last_12m") - F.col("wavg_price_prev_12m")), F.col("wavg_price_prev_12m")))
+          .withColumn("price_change_pct", sdiv(100 * (F.col("last_unit_price") - F.col("first_unit_price")), F.col("first_unit_price")))
           .withColumn("price_change_abs", F.col("last_unit_price") - F.col("first_unit_price"))
           .withColumn("years_span", F.datediff("last_purchase_date", "first_purchase_date") / 365.25)
           .withColumn("cagr_pct", F.when((F.col("years_span") >= 1) & (F.col("first_unit_price") > 0),
-                                         100 * (F.pow(F.col("last_unit_price") / F.col("first_unit_price"),
-                                                      1 / F.col("years_span")) - 1)))
-          .withColumn("price_spread_pct", 100 * (F.col("max_unit_price") - F.col("min_unit_price")) / F.col("min_unit_price"))
+                                         100 * (F.pow(sdiv(F.col("last_unit_price"), F.col("first_unit_price")),
+                                                      sdiv(1, F.col("years_span"))) - 1)))
+          .withColumn("price_spread_pct", sdiv(100 * (F.col("max_unit_price") - F.col("min_unit_price")), F.col("min_unit_price")))
           .withColumn("price_trend", F.when(F.col("receipts") == 1, "Single purchase")
                       .when(F.col("price_change_pct") >= 10, "Increased (≥10%)")
                       .when(F.col("price_change_pct") <= -10, "Decreased (≥10%)")
@@ -503,7 +510,7 @@ def build_vendor_summary() -> DataFrame:
     cur = (h.join(s.select("item_no", "vendor_no", "last_purchase_date"), ["item_no", "vendor_no"])
             .filter(F.col("posting_date") > F.date_sub("last_purchase_date", 30))
             .groupBy("item_no", "vendor_no")
-            .agg((F.sum("cost_amount_actual") / F.sum("invoiced_qty")).alias("current_price")))
+            .agg((sdiv(F.sum("cost_amount_actual"), F.sum("invoiced_qty"))).alias("current_price")))
     s = s.join(cur, ["item_no", "vendor_no"], "left")
     # --- benchmark = cheapest current price among vendors whose last purchase is within +-45 days of this one
     #     (diesel jumped 60% in Apr-2026: a wider window compares March prices with June prices)
@@ -520,7 +527,7 @@ def build_vendor_summary() -> DataFrame:
     # --- extra paid (last 12 months) = for every month: qty from this vendor x (its month price - cheapest vendor's
     #     price for the item in the SAME month); only months where 2+ vendors supplied and the gap is < 5x
     vm = (h.filter(last12).groupBy("item_no", "vendor_no", F.trunc("posting_date", "MM").alias("m"))
-           .agg(F.sum("invoiced_qty").alias("q"), (F.sum("cost_amount_actual") / F.sum("invoiced_qty")).alias("p")))
+           .agg(F.sum("invoiced_qty").alias("q"), (sdiv(F.sum("cost_amount_actual"), F.sum("invoiced_qty"))).alias("p")))
     wm = Window.partitionBy("item_no", "m")
     extra = (vm.withColumn("pmin", F.min("p").over(wm)).withColumn("nv", F.count("*").over(wm))
                .filter((F.col("nv") > 1) & (F.col("p") > F.col("pmin")) & (F.col("p") <= 6 * F.col("pmin")))
@@ -535,7 +542,7 @@ def build_vendor_summary() -> DataFrame:
                                                        F.col("best_recent_price_item")))
           .withColumn("cheapest_vendor", F.when(F.col("best_recent_price_item").isNotNull(), F.col("cheapest_vendor")))
           .withColumn("gap_vs_best_price_pct", F.when(F.col("best_recent_price_item") > 0,
-                      100 * (F.col("current_price") - F.col("best_recent_price_item")) / F.col("best_recent_price_item")))
+                      sdiv(100 * (F.col("current_price") - F.col("best_recent_price_item")), F.col("best_recent_price_item"))))
           # > 5x the cheapest is almost always a UoM / pack-size entry mistake (e.g. 500 g posted as 500 kg)
           .withColumn("price_check", F.when(F.col("gap_vs_best_price_pct") > 500, "Check UoM / price")
                       .when(F.col("gap_vs_best_price_pct").isNotNull(), "OK"))
@@ -572,12 +579,12 @@ def build_consumption_monthly() -> DataFrame:
           .withColumn("prior_6m_avg_qty", F.coalesce(F.sum("consumed_qty").over(
               Window.partitionBy("item_no", "department").orderBy("month_idx").rangeBetween(-6, -1)), F.lit(0.0)) / 6)
           .withColumn("vs_prior_6m_avg_pct", F.when(F.col("prior_6m_avg_qty") > 0,
-                      100 * (F.col("consumed_qty") - F.col("prior_6m_avg_qty")) / F.col("prior_6m_avg_qty")))
+                      sdiv(100 * (F.col("consumed_qty") - F.col("prior_6m_avg_qty")), F.col("prior_6m_avg_qty"))))
           .withColumn("consumption_flag", F.when(F.col("prior_6m_avg_qty") <= 0, "New / restarted")
                       .when(F.col("consumed_qty") > 2 * F.col("prior_6m_avg_qty"), "Spike (>2x 6m avg)")
                       .when(F.col("consumed_qty") < 0.5 * F.col("prior_6m_avg_qty"), "Drop (<0.5x 6m avg)")
                       .otherwise("Normal"))
-          .withColumn("consumed_unit_cost", F.when(F.col("consumed_qty") > 0, F.col("consumed_value") / F.col("consumed_qty")))
+          .withColumn("consumed_unit_cost", F.when(F.col("consumed_qty") > 0, sdiv(F.col("consumed_value"), F.col("consumed_qty"))))
           .withColumn("year", F.year("month_start")).withColumn("year_month", F.date_format("month_start", "yyyy-MM")))
     return (m.join(dim_items(), "item_no", "left").drop("month_idx")
              .withColumn("_refreshed_at", F.current_timestamp()))
@@ -612,7 +619,7 @@ def build_stock_position() -> DataFrame:
           .filter((F.col("month_start") >= F.add_months(cur, -6)) & (F.col("month_start") < cur))
           .groupBy("item_no").agg((F.sum("consumed_qty") / 6).alias("item_avg_monthly_consumption_6m")))
     s = (s.join(c6, "item_no", "left")
-          .withColumn("avg_unit_cost", F.when(F.col("stock_qty") > 0, F.col("stock_value") / F.col("stock_qty")))
+          .withColumn("avg_unit_cost", F.when(F.col("stock_qty") > 0, sdiv(F.col("stock_value"), F.col("stock_qty"))))
           .withColumn("days_since_last_issue", F.datediff(today(), "last_issue_date"))
           .withColumn("days_since_last_outward", F.datediff(today(), "last_outward_date"))
           .withColumn("days_since_last_inward", F.datediff(today(), "last_inward_date"))
@@ -625,7 +632,7 @@ def build_stock_position() -> DataFrame:
                        .when(F.col("idle_days") > 180, "Slow-moving (6-12m)")
                        .otherwise("Active (≤6m)"))
           .withColumn("months_of_cover_item", F.when(F.col("item_avg_monthly_consumption_6m") > 0,
-                      F.greatest(F.col("stock_qty"), F.lit(0.0)) / F.col("item_avg_monthly_consumption_6m")))
+                      sdiv(F.greatest(F.col("stock_qty"), F.lit(0.0)), F.col("item_avg_monthly_consumption_6m"))))
           .withColumn("cover_status",
                       F.when(F.coalesce("item_avg_monthly_consumption_6m", F.lit(0.0)) <= 0, "No consumption (6m)")
                        .when(F.col("stock_qty") <= 0, "Stock-out")
@@ -654,18 +661,19 @@ def build_stock_open_lots() -> DataFrame:
     origin type, vendor, PO and purchase price (Cost Amount (Actual) / invoiced qty, the same rule as the price pages)."""
     o = tbl(f"{BRONZE}.stock_open_entries").drop("_run_id", "_ingested_at")
     links = tbl(f"{BRONZE}.transfer_links").select(F.col("entry_no").alias("_cur"), "from_entry_no")
-    # follow transfer -> transferred-from entry until no lot points at a transfer any more (max 15 hops).
-    # cache() (not localCheckpoint): if Kubernetes removes an executor, Spark can recompute cached blocks.
-    t = o.select("entry_no", F.col("entry_no").alias("_cur")).cache()
-    for hop in range(15):
-        if t.join(links, "_cur", "left_semi").limit(1).count() == 0:
-            break
-        nxt = (t.join(links, "_cur", "left")
-                .select("entry_no", F.coalesce("from_entry_no", "_cur").alias("_cur"))).cache()
-        nxt.count()
-        t.unpersist()
-        t = nxt
-    print(f"  [lots] transfer chains followed in {hop} hop(s)", flush=True)
+    # follow transfer -> transferred-from entry until there is no link any more (max 15 hops).
+    # Done in plain Python on the driver: ~170k links are just integer pairs (a few MB), so no Spark
+    # cache / checkpoint / repeated jobs are needed (those can exhaust executor or driver memory on k8s).
+    link_map = {int(r[0]): int(r[1]) for r in links.select("_cur", "from_entry_no").collect()}
+    pairs, max_hops = [], 0
+    for r in o.select("entry_no").collect():
+        cur, hops = int(r[0]), 0
+        while hops < 15 and cur in link_map:
+            cur, hops = link_map[cur], hops + 1
+        pairs.append((int(r[0]), cur))
+        max_hops = max(max_hops, hops)
+    t = spark.createDataFrame(pairs, "entry_no int, _cur int")
+    print(f"  [lots] {len(pairs):,} open entries traced, longest transfer chain {max_hops} hop(s)", flush=True)
     org = tbl(f"{BRONZE}.inbound_origin").select(
         F.col("entry_no").alias("_cur"), F.col("entry_type").alias("_ot"), F.col("posting_date").alias("origin_date"),
         F.col("document_no").alias("origin_document_no"), "vendor_no", "vendor_name")
@@ -680,7 +688,7 @@ def build_stock_open_lots() -> DataFrame:
               .withColumn("vendor_name", F.when(F.col("vendor_name") != "", F.trim("vendor_name"))
                           .otherwise(F.concat(F.lit("(no vendor - "), F.lower("origin_type"), F.lit(")"))))
               .withColumn("unit_cost", F.when(F.col("quantity") != 0,
-                          (F.col("cost_amount_actual") + F.col("cost_amount_expected")) / F.col("quantity")))
+                          sdiv(F.col("cost_amount_actual") + F.col("cost_amount_expected"), F.col("quantity"))))
               .withColumn("remaining_value", F.col("remaining_qty") * F.coalesce("unit_cost", F.lit(0.0)))
               .withColumn("lot_age_days", F.datediff(asof, F.coalesce("origin_date", "posting_date")))
               .withColumn("lot_age_bucket", F.when(F.col("lot_age_days") <= 90, "1. 0-90 days")
@@ -719,7 +727,7 @@ def build_consumption_pattern() -> DataFrame:
           .withColumn("avg_monthly_value_12m", F.col("value_12m") / 12)
           .withColumn("std_monthly_qty_12m", F.sqrt(F.greatest(F.col("_sumsq_12m") / 12 - F.col("avg_monthly_qty_12m") ** 2, z)))
           .withColumn("cv_12m", F.when(F.col("avg_monthly_qty_12m") > 0,
-                                       F.col("std_monthly_qty_12m") / F.col("avg_monthly_qty_12m")))
+                                       sdiv(F.col("std_monthly_qty_12m"), F.col("avg_monthly_qty_12m"))))
           .withColumn("consumption_pattern",
                       F.when((F.col("months_active_12m") >= 10) & (F.col("cv_12m") < 0.5), "Regular - steady")
                        .when(F.col("months_active_12m") >= 10, "Regular - fluctuating")
@@ -728,21 +736,21 @@ def build_consumption_pattern() -> DataFrame:
                        .when(F.col("months_active_12m") >= 1, "Rare (1-2 months)")
                        .otherwise("No issue in last 12m"))
           .withColumn("trend_3m_vs_12m_pct", F.when(F.col("avg_monthly_qty_12m") > 0,
-                      100 * (F.col("avg_monthly_qty_3m") - F.col("avg_monthly_qty_12m")) / F.col("avg_monthly_qty_12m")))
+                      sdiv(100 * (F.col("avg_monthly_qty_3m") - F.col("avg_monthly_qty_12m")), F.col("avg_monthly_qty_12m"))))
           .withColumn("consumption_trend", F.when(F.col("months_active_12m") < 3, "n/a (too few months)")
                       .when(F.col("trend_3m_vs_12m_pct") > 25, "Rising")
                       .when(F.col("trend_3m_vs_12m_pct") < -25, "Falling").otherwise("Stable"))
           .withColumn("qty_yoy_pct", F.when(F.col("qty_prev_12m") > 0,
-                      100 * (F.col("qty_12m") - F.col("qty_prev_12m")) / F.col("qty_prev_12m")))
+                      sdiv(100 * (F.col("qty_12m") - F.col("qty_prev_12m")), F.col("qty_prev_12m"))))
           .drop("_sumsq_12m"))
     # ABC by 12m consumption value inside each department
     w = Window.partitionBy("department").orderBy(F.desc("value_12m"), "item_no")
     p = (p.withColumn("_cum", F.sum("value_12m").over(w.rowsBetween(Window.unboundedPreceding, 0)))
           .withColumn("_tot", F.sum("value_12m").over(Window.partitionBy("department")))
           .withColumn("abc_class", F.when(F.col("value_12m") <= 0, "-")
-                      .when(F.col("_cum") / F.col("_tot") <= 0.8, "A").when(F.col("_cum") / F.col("_tot") <= 0.95, "B")
+                      .when(sdiv(F.col("_cum"), F.col("_tot")) <= 0.8, "A").when(sdiv(F.col("_cum"), F.col("_tot")) <= 0.95, "B")
                       .otherwise("C"))
-          .withColumn("share_of_dept_value_12m_pct", F.when(F.col("_tot") > 0, 100 * F.col("value_12m") / F.col("_tot")))
+          .withColumn("share_of_dept_value_12m_pct", F.when(F.col("_tot") > 0, sdiv(100 * F.col("value_12m"), F.col("_tot"))))
           .drop("_cum", "_tot"))
     # stock is item-wise (item ledger, all locations) -> cover = item stock / item's 6m avg use in ALL departments
     st = tbl(f"{GOLD}.item_stock_position").select(
@@ -757,10 +765,10 @@ def build_consumption_pattern() -> DataFrame:
     h = h.withColumn("_last", F.max("posting_date").over(Window.partitionBy("item_no")))
     in30 = F.col("posting_date") > F.date_sub("_last", 30)
     lp = (h.groupBy("item_no")
-           .agg((F.sum(F.when(in30, F.col("cost_amount_actual"))) / F.sum(F.when(in30, F.col("invoiced_qty"))))
+           .agg((sdiv(F.sum(F.when(in30, F.col("cost_amount_actual"))), F.sum(F.when(in30, F.col("invoiced_qty")))))
                 .alias("latest_purchase_price"),
                 F.max("posting_date").alias("latest_purchase_date"),
-                (F.sum(F.when(in12, F.col("cost_amount_actual"))) / F.sum(F.when(in12, F.col("invoiced_qty"))))
+                (sdiv(F.sum(F.when(in12, F.col("cost_amount_actual"))), F.sum(F.when(in12, F.col("invoiced_qty")))))
                 .alias("wavg_purchase_price_12m")))
     p = (p.join(st, "item_no", "left").join(lp, "item_no", "left")
           .join(dim_items(), "item_no", "left")
@@ -768,7 +776,7 @@ def build_consumption_pattern() -> DataFrame:
           .withColumn("cover_status", F.when(F.coalesce("item_avg_monthly_consumption_6m", z) <= 0, "No consumption (6m)")
                       .otherwise(F.coalesce("cover_status", F.lit("Stock-out"))))
           .withColumn("price_change_latest_vs_12m_pct", F.when(F.col("wavg_purchase_price_12m") > 0,
-                      100 * (F.col("latest_purchase_price") - F.col("wavg_purchase_price_12m")) / F.col("wavg_purchase_price_12m")))
+                      sdiv(100 * (F.col("latest_purchase_price") - F.col("wavg_purchase_price_12m")), F.col("wavg_purchase_price_12m"))))
           # extra (+) / saving (-) per year if the department keeps consuming at the latest purchase price
           .withColumn("price_impact_12m", F.col("qty_12m") * (F.col("latest_purchase_price") - F.col("wavg_purchase_price_12m")))
           .withColumn("as_of_date", today()))
@@ -867,9 +875,9 @@ def _price_base():
     last12 = F.col("posting_date") > F.add_months(asof, -12)
     prev12 = (F.col("posting_date") > F.add_months(asof, -24)) & ~last12
     item = (h.groupBy("item_no")
-             .agg((F.sum(F.when(prev12, F.col("cost_amount_actual"))) / F.sum(F.when(prev12, F.col("invoiced_qty"))))
+             .agg((sdiv(F.sum(F.when(prev12, F.col("cost_amount_actual"))), F.sum(F.when(prev12, F.col("invoiced_qty")))))
                   .alias("base_price"),
-                  (F.sum(F.when(last12, F.col("cost_amount_actual"))) / F.sum(F.when(last12, F.col("invoiced_qty"))))
+                  (sdiv(F.sum(F.when(last12, F.col("cost_amount_actual"))), F.sum(F.when(last12, F.col("invoiced_qty")))))
                   .alias("item_price_12m"),
                   F.countDistinct(F.when(last12 | prev12, F.col("year_month"))).alias("months_bought_24m"),
                   F.max("posting_date").alias("last_purchase_date"))
@@ -879,14 +887,14 @@ def _price_base():
                           .when(F.col("months_bought_24m") >= 6, "2. Frequent (6-11 months)")
                           .when(F.col("months_bought_24m") >= 3, "3. Repeat (3-5 months)")
                           .otherwise("4. Occasional (2 months)"))
-             .withColumn("item_price_change_pct", 100 * (F.col("item_price_12m") / F.col("base_price") - 1))
+             .withColumn("item_price_change_pct", 100 * (sdiv(F.col("item_price_12m"), F.col("base_price")) - 1))
              .withColumn("item_price_bucket", bucket("item_price_change_pct")))
     # current price = item's buys in the 30 days up to its last purchase (same rule as everywhere else)
     cur = (h.join(item.select("item_no", "last_purchase_date"), "item_no")
             .filter(F.col("posting_date") > F.date_sub("last_purchase_date", 30))
-            .groupBy("item_no").agg((F.sum("cost_amount_actual") / F.sum("invoiced_qty")).alias("current_price")))
+            .groupBy("item_no").agg((sdiv(F.sum("cost_amount_actual"), F.sum("invoiced_qty"))).alias("current_price")))
     item = (item.join(cur, "item_no", "left")
-                .withColumn("current_vs_base_pct", 100 * (F.col("current_price") / F.col("base_price") - 1)))
+                .withColumn("current_vs_base_pct", 100 * (sdiv(F.col("current_price"), F.col("base_price")) - 1)))
     return h, item, last12, prev12
 
 
@@ -905,9 +913,9 @@ def build_item_dept_price_change() -> DataFrame:
            .agg(F.sum("invoiced_qty").alias("qty_prev_12m"), F.sum("cost_amount_actual").alias("value_prev_12m")))
     out = (d.join(tv, ["item_no", "department"], "left").join(pv, ["item_no", "department"], "left")
             .join(item, "item_no").join(dim_items(), "item_no", "left")
-            .withColumn("price_12m", F.col("value_12m") / F.col("qty_12m"))
+            .withColumn("price_12m", sdiv(F.col("value_12m"), F.col("qty_12m")))
             .withColumn("value_12m_at_base", F.col("qty_12m") * F.col("base_price"))
-            .withColumn("price_change_pct", 100 * (F.col("price_12m") / F.col("base_price") - 1))
+            .withColumn("price_change_pct", 100 * (sdiv(F.col("price_12m"), F.col("base_price")) - 1))
             .withColumn("price_bucket", bucket("price_change_pct"))
             # > 6x or < 1/6 of last year's price: almost always a UoM / pack size / wrong item code, not a price move
             .withColumn("data_check", F.when((F.col("price_12m") > 6 * F.col("base_price"))
@@ -921,7 +929,7 @@ def build_item_dept_price_change() -> DataFrame:
             .withColumn("extra_cost_12m", F.col("value_12m") - F.col("value_12m_at_base"))
             .withColumn("dept_spend_12m", F.sum("value_12m").over(Window.partitionBy("department")))
             .withColumn("qty_change_pct", F.when(F.col("qty_prev_12m") > 0,
-                                                 100 * (F.col("qty_12m") / F.col("qty_prev_12m") - 1))))
+                                                 100 * (sdiv(F.col("qty_12m"), F.col("qty_prev_12m")) - 1))))
     return out.withColumn("_refreshed_at", F.current_timestamp())
 
 
@@ -979,22 +987,22 @@ def build_vendor_price_monthly() -> DataFrame:
            .withColumn("vendor_name", F.col("_vn_r3")).drop("_vn_r3", "_vn_r12")
            .join(vm.select("item_no", "vendor_no", "department", "midx", "cost", "qty", "receipts"), ["item_no", "vendor_no", "department", "midx"], "left")
            .join(keep, ["item_no", "vendor_no"])
-           .withColumn("vendor_price_month", F.when(F.col("qty") > 0, F.col("cost") / F.col("qty")))
-           .withColumn("rolling_3m_price", F.col("r3_value") / F.col("r3_qty"))
-           .withColumn("rolling_12m_price", F.col("r12_value") / F.col("r12_qty")))
+           .withColumn("vendor_price_month", F.when(F.col("qty") > 0, sdiv(F.col("cost"), F.col("qty"))))
+           .withColumn("rolling_3m_price", sdiv(F.col("r3_value"), F.col("r3_qty")))
+           .withColumn("rolling_12m_price", sdiv(F.col("r12_value"), F.col("r12_qty"))))
     w_im = Window.partitionBy("item_no", "midx")
     w_ivm = Window.partitionBy("item_no", "midx", "vendor_no")
-    g = (g.withColumn("item_avg_3m_price", F.sum("r3_value").over(w_im) / F.sum("r3_qty").over(w_im))
+    g = (g.withColumn("item_avg_3m_price", sdiv(F.sum("r3_value").over(w_im), F.sum("r3_qty").over(w_im)))
           # vendor's company-wide rolling 3m price (all departments) -> benchmark = cheapest vendor company-wide
-          .withColumn("vendor_3m_price_all_depts", F.sum("r3_value").over(w_ivm) / F.sum("r3_qty").over(w_ivm))
+          .withColumn("vendor_3m_price_all_depts", sdiv(F.sum("r3_value").over(w_ivm), F.sum("r3_qty").over(w_ivm)))
           .withColumn("cheapest_3m_price", F.min("vendor_3m_price_all_depts").over(w_im))
           .withColumn("cheapest_vendor_3m", F.min_by("vendor_name", "vendor_3m_price_all_depts").over(w_im))
           .withColumn("vendors_active_3m", F.size(F.collect_set("vendor_no").over(w_im)))
           .withColumn("vendor_rank_3m", F.dense_rank().over(w_im.orderBy("vendor_3m_price_all_depts")))
           .withColumn("gap_vs_cheapest_pct", F.when(F.col("vendors_active_3m") > 1,
-                      100 * (F.col("rolling_3m_price") / F.col("cheapest_3m_price") - 1)))
+                      100 * (sdiv(F.col("rolling_3m_price"), F.col("cheapest_3m_price")) - 1)))
           .withColumn("gap_vs_item_avg_pct", F.when(F.col("vendors_active_3m") > 1,
-                      100 * (F.col("rolling_3m_price") / F.col("item_avg_3m_price") - 1)))
+                      100 * (sdiv(F.col("rolling_3m_price"), F.col("item_avg_3m_price")) - 1)))
           .withColumn("extra_vs_cheapest_3m", F.when(F.col("vendors_active_3m") > 1,
                       F.col("r3_qty") * (F.col("rolling_3m_price") - F.col("cheapest_3m_price")))))
     # previous purchase month of the same vendor + rolling 12m one year earlier
@@ -1004,13 +1012,13 @@ def build_vendor_price_monthly() -> DataFrame:
               .withColumn("prev_buy_midx", F.lag("midx").over(w_v))
               .select("item_no", "vendor_no", "department", "midx", "prev_buy_price", "prev_buy_midx"))
     ly = r12.select("item_no", "vendor_no", "department", (F.col("midx") + 12).alias("midx"),
-                    (F.col("r12_value") / F.col("r12_qty")).alias("rolling_12m_price_ly"))
+                    (sdiv(F.col("r12_value"), F.col("r12_qty"))).alias("rolling_12m_price_ly"))
     g = (g.join(own, ["item_no", "vendor_no", "department", "midx"], "left").join(ly, ["item_no", "vendor_no", "department", "midx"], "left")
           .withColumn("shift_vs_prev_buy_pct", F.when(F.col("prev_buy_price") > 0,
-                      100 * (F.col("vendor_price_month") / F.col("prev_buy_price") - 1)))
+                      100 * (sdiv(F.col("vendor_price_month"), F.col("prev_buy_price")) - 1)))
           .withColumn("months_since_prev_buy", F.col("midx") - F.col("prev_buy_midx"))
           .withColumn("yoy_pct", F.when(F.col("rolling_12m_price_ly") > 0,
-                      100 * (F.col("rolling_12m_price") / F.col("rolling_12m_price_ly") - 1)))
+                      100 * (sdiv(F.col("rolling_12m_price"), F.col("rolling_12m_price_ly")) - 1)))
           .withColumn("r12_value_at_ly_price", F.col("r12_qty") * F.col("rolling_12m_price_ly"))
           .withColumn("price_shift", F.when(F.col("shift_vs_prev_buy_pct").isNull(), None)
                       .when(F.col("shift_vs_prev_buy_pct") > 5, "Increase (>5%)")
@@ -1058,14 +1066,14 @@ def build_dept_item_vendor_compare() -> DataFrame:
     last12 = F.col("posting_date") > F.add_months(asof, -12)
     q = (h.groupBy("department", "item_no", "vendor_no", "quarter_start")
           .agg(F.sum("cost_amount_actual").alias("v"), F.sum("invoiced_qty").alias("q")))
-    qp = q.withColumn("p", F.col("v") / F.col("q"))
+    qp = q.withColumn("p", sdiv(F.col("v"), F.col("q")))
     first_last = (qp.groupBy("department", "item_no", "vendor_no")
                     .agg(F.min_by("p", "quarter_start").alias("first_quarter_price"),
                          F.max_by("p", "quarter_start").alias("latest_quarter_price"),
                          F.min("quarter_start").alias("first_quarter_start"),
                          F.max("quarter_start").alias("latest_quarter_start"),
                          F.count("*").alias("quarters_bought"),
-                         (F.max("p") / F.min("p")).alias("_spread")))
+                         (sdiv(F.max("p"), F.min("p"))).alias("_spread")))
     pair = (h.groupBy("department", "item_no", "vendor_no")
              .agg(F.max("vendor_name").alias("vendor_name"), F.first("vendors_in_dept").alias("vendors_in_dept"),
                   F.sum("invoiced_qty").alias("qty_24m"), F.sum("cost_amount_actual").alias("spend_24m"),
@@ -1074,7 +1082,7 @@ def build_dept_item_vendor_compare() -> DataFrame:
                   F.max("posting_date").alias("last_purchase_date")))
     # company-wide current price of each vendor = its latest quarter (all departments), if bought in last 6 months
     cq = (h.groupBy("item_no", "vendor_no", "quarter_start")
-           .agg((F.sum("cost_amount_actual") / F.sum("invoiced_qty")).alias("p"),
+           .agg((sdiv(F.sum("cost_amount_actual"), F.sum("invoiced_qty"))).alias("p"),
                 F.max("posting_date").alias("lastd"), F.max("vendor_name").alias("vn")))
     cur = (cq.groupBy("item_no", "vendor_no")
              .agg(F.max_by("p", "quarter_start").alias("vendor_current_price"), F.max("lastd").alias("vendor_lastd"),
@@ -1088,15 +1096,15 @@ def build_dept_item_vendor_compare() -> DataFrame:
     vq = h.filter(last12).groupBy("item_no", "vendor_no").agg(F.sum("invoiced_qty").alias("_vq"))
     iq = vq.groupBy("item_no").agg(F.sum("_vq").alias("_iq"))
     best = (best.join(vq.withColumnRenamed("vendor_no", "_cheap_vno"), ["item_no", "_cheap_vno"], "left").join(iq, "item_no", "left")
-                .withColumn("cheapest_vendor_qty_share_pct", 100 * F.coalesce("_vq", F.lit(0.0)) / F.col("_iq"))
+                .withColumn("cheapest_vendor_qty_share_pct", sdiv(100 * F.coalesce("_vq", F.lit(0.0)), F.col("_iq")))
                 .drop("_cheap_vno", "_vq", "_iq"))
     out = (pair.join(first_last, ["department", "item_no", "vendor_no"])
               .join(best, "item_no", "left").join(dim_items(), "item_no", "left")
               .withColumn("is_current_vendor", F.col("last_purchase_date") > F.add_months(asof, -6))
               .withColumn("price_shift_pct", F.when(F.col("quarters_bought") > 1,
-                          100 * (F.col("latest_quarter_price") / F.col("first_quarter_price") - 1)))
+                          100 * (sdiv(F.col("latest_quarter_price"), F.col("first_quarter_price")) - 1)))
               .withColumn("gap_vs_cheapest_pct", F.when(F.col("current_vendors_company") >= 2,
-                          100 * (F.col("latest_quarter_price") / F.col("cheapest_current_price") - 1)))
+                          100 * (sdiv(F.col("latest_quarter_price"), F.col("cheapest_current_price")) - 1)))
               .withColumn("data_check", F.when((F.col("_spread") > 6) | (F.col("gap_vs_cheapest_pct") > 500)
                                                | (F.col("gap_vs_cheapest_pct") < -83), "Check UoM / price").otherwise("OK"))
               .withColumn("_sav", F.when(F.col("is_current_vendor") & (F.col("gap_vs_cheapest_pct") > 2)
@@ -1136,7 +1144,7 @@ def build_dept_item_vendor_quarterly() -> DataFrame:
     chk = tbl(f"{GOLD}.dept_item_vendor_compare").select("department", "item_no", "vendor_no", "data_check", "action",
                                                          "is_current_vendor")
     out = (q.join(chk, ["department", "item_no", "vendor_no"], "left").join(dim_items(), "item_no", "left")
-             .withColumn("unit_price", F.col("value") / F.col("qty")))
+             .withColumn("unit_price", sdiv(F.col("value"), F.col("qty"))))
     return out.withColumn("_refreshed_at", F.current_timestamp())
 
 
@@ -1149,13 +1157,13 @@ def _rate_base():
     h = (tbl(f"{GOLD}.purchase_price_history").filter("price_valid").filter(F.col("posting_date") >= m0)
          .withColumn("month_start", F.trunc("posting_date", "MM"))
          .withColumn("month_label", F.date_format("posting_date", "yyyy-MM MMM"))
-         .withColumn("rate", F.col("cost_amount_actual") / F.col("invoiced_qty")))
+         .withColumn("rate", sdiv(F.col("cost_amount_actual"), F.col("invoiced_qty"))))
     di = (h.groupBy("department", "item_no")
            .agg(F.count("*").alias("item_purchase_count"), F.countDistinct("vendor_no").alias("item_vendor_count"),
                 F.min("rate").alias("item_min_rate"), F.max("rate").alias("item_max_rate"),
-                (F.sum("cost_amount_actual") / F.sum("invoiced_qty")).alias("item_avg_rate"))
+                (sdiv(F.sum("cost_amount_actual"), F.sum("invoiced_qty"))).alias("item_avg_rate"))
            .filter((F.col("item_purchase_count") >= 2) | (F.col("item_vendor_count") >= 2))
-           .withColumn("deviation_pct", 100 * (F.col("item_max_rate") / F.col("item_min_rate") - 1))
+           .withColumn("deviation_pct", 100 * (sdiv(F.col("item_max_rate"), F.col("item_min_rate")) - 1))
            .withColumn("flag", F.when(F.col("deviation_pct") > 100, "FLAG >100%").otherwise(""))
            # > 6x between cheapest and dearest receipt is almost always a UoM / pack-size / item-code issue
            .withColumn("data_check", F.when(F.col("item_max_rate") > 6 * F.col("item_min_rate"), "Check UoM / price")
@@ -1164,7 +1172,7 @@ def _rate_base():
     # comparing with the lowest rate of the whole year would count every litre after a price rise as overpaid)
     # compare VENDORS, not single trucks: cheapest vendor's monthly average rate in the same month
     vmr = (h.groupBy("department", "item_no", "month_start", "vendor_no")
-             .agg((F.sum("cost_amount_actual") / F.sum("invoiced_qty")).alias("_vr")))
+             .agg((sdiv(F.sum("cost_amount_actual"), F.sum("invoiced_qty"))).alias("_vr")))
     mm = vmr.groupBy("department", "item_no", "month_start").agg(F.min("_vr").alias("month_min_rate"))
     h = h.join(vmr, ["department", "item_no", "month_start", "vendor_no"])
     return h.join(di, ["department", "item_no"]).join(mm, ["department", "item_no", "month_start"])
@@ -1179,7 +1187,7 @@ def build_dept_item_vendor_monthly() -> DataFrame:
                  F.first("item_vendor_count").alias("item_vendor_count"), F.first("data_check").alias("data_check"),
                  F.first("flag").alias("flag"))
             .join(dim_items(), "item_no", "left")
-            .withColumn("rate", F.col("value") / F.col("qty")))
+            .withColumn("rate", sdiv(F.col("value"), F.col("qty"))))
     return out.withColumn("_refreshed_at", F.current_timestamp())
 
 
@@ -1197,8 +1205,8 @@ def build_dept_item_vendor_rate_stats() -> DataFrame:
                  F.max("posting_date").alias("last_purchase_date"),
                  *[F.first(c).alias(c) for c in ["item_min_rate", "item_max_rate", "item_avg_rate", "item_purchase_count",
                                                  "item_vendor_count", "deviation_pct", "flag", "data_check"]])
-            .withColumn("vendor_avg_rate", F.col("total_value") / F.col("total_qty"))
-            .withColumn("vendor_vs_item_min_pct", 100 * (F.col("vendor_avg_rate") / F.col("item_min_rate") - 1))
+            .withColumn("vendor_avg_rate", sdiv(F.col("total_value"), F.col("total_qty")))
+            .withColumn("vendor_vs_item_min_pct", 100 * (sdiv(F.col("vendor_avg_rate"), F.col("item_min_rate")) - 1))
             .join(dim_items(), "item_no", "left"))
     return out.withColumn("_refreshed_at", F.current_timestamp())
 
