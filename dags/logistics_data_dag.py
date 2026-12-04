@@ -19,7 +19,7 @@ with DAG(
     description='Logistics -> lakehouse.logistics.raw_data / active_trips / vehicle_master / tyre_module / trip_vendor_driver + lakehouse.koyla.koyla_*, every 3 hrs',
     schedule='30 */3 * * *',
     catchup=False,
-    max_active_runs=5,
+    max_active_runs=1,   # one run at a time: parallel runs MERGE/overwrite the same Iceberg tables and conflict
     tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:

@@ -18,7 +18,7 @@ with DAG(
     description='NAV MIS lab report -> lakehouse.nav_raw_data.lab_report_data (incremental MERGE)',
     schedule=None,
     catchup=False,
-    max_active_runs=5,
+    max_active_runs=1,   # one run at a time: parallel runs MERGE/overwrite the same Iceberg tables and conflict
     tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:

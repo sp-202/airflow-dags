@@ -19,7 +19,7 @@ with DAG(
     description='Inventory Pipeline - Item Price, Consumption & Stock (ANRML)',
     schedule=None,
     catchup=False,
-    max_active_runs=5,
+    max_active_runs=1,   # one run at a time: parallel runs MERGE/overwrite the same Iceberg tables and conflict
     tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:

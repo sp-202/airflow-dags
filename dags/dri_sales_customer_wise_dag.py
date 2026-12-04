@@ -18,7 +18,7 @@ with DAG(
     description='DRI sales per customer -> lakehouse.nav_gold.dri_sales_customer_wise (incremental MERGE)',
     schedule=None,
     catchup=False,
-    max_active_runs=5,
+    max_active_runs=1,   # one run at a time: parallel runs MERGE/overwrite the same Iceberg tables and conflict
     tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:

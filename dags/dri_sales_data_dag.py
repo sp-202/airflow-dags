@@ -18,7 +18,7 @@ with DAG(
     description='DRI sales -> lakehouse.dri_db.dri_sales_db (full rebuild)',
     schedule=None,
     catchup=False,
-    max_active_runs=5,
+    max_active_runs=1,   # one run at a time: parallel runs MERGE/overwrite the same Iceberg tables and conflict
     tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:
