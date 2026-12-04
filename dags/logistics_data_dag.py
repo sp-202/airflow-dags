@@ -1,4 +1,5 @@
-"""Every 3 h (UTC 0:30, 3:30, ...): closed trips (incremental MERGE) -> active trips -> vehicle master (full rebuilds)."""
+"""Every 3 h (UTC 0:30, 3:30, ...): closed trips (incremental MERGE) -> active trips -> vehicle master ->
+Koyla vehicles / payload limits + tyre module (full rebuilds)."""
 from airflow.sdk import DAG
 import os
 import pendulum
@@ -15,7 +16,7 @@ with DAG(
     'logistics-incremental-data-v1',
     is_paused_upon_creation=False,
     default_args=default_args,
-    description='Logistics -> lakehouse.logistics.raw_data / active_trips / vehicle_master, every 3 hrs',
+    description='Logistics -> lakehouse.logistics.raw_data / active_trips / vehicle_master / tyre_module + lakehouse.test.koyla_*, every 3 hrs',
     schedule='30 */3 * * *',
     catchup=False,
     max_active_runs=5,
@@ -55,4 +56,16 @@ with DAG(
         },
     )
 
-    logistics_closed_trip >> logistics_current_trip >> logistics_vehicle_master
+    # lakehouse.test.koyla_vehicles, lakehouse.test.koyla_limit, lakehouse.logistics.tyre_module
+    logistics_vehicle_tyre = LakehouseSparkOperator(
+        task_id='extract_vehicle_tyre_masters',
+        application_file="spark_lakehouse_template.yaml",
+        params={
+            'app_name': 'spark-logistics-vehicle-tyre',
+            'script': 'logistics_vehicle_tyre_lakehouse.py',
+            'min_executors': 1,
+            'max_executors': 1,
+        },
+    )
+
+    logistics_closed_trip >> logistics_current_trip >> logistics_vehicle_master >> logistics_vehicle_tyre
