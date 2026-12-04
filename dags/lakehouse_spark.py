@@ -10,7 +10,7 @@ LakehouseSparkOperator: runs one Spark 4.2.1 job on the lakehouse (Iceberg, Grav
                 "min_executors": 1, "max_executors": 1},
     )
 
-The rendered template is a driver pod spec; KubernetesPodOperator runs it in namespace spark-test,
+The rendered template is a driver pod spec; KubernetesPodOperator runs it in namespace spark-jobs,
 streams its log into the task log and deletes it at the end (executors are owned by the driver
 pod, so they go with it). All tunables and their defaults: spark_lakehouse_template.yaml.
 """
@@ -27,7 +27,7 @@ class LakehouseSparkOperator(KubernetesPodOperator):
 
     def __init__(self, *, application_file: str, **kwargs):
         self.application_file = application_file
-        kwargs.setdefault("namespace", "spark-test")
+        kwargs.setdefault("namespace", "spark-jobs")
         kwargs.setdefault("in_cluster", True)
         kwargs.setdefault("random_name_suffix", True)
         kwargs.setdefault("get_logs", True)

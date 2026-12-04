@@ -20,7 +20,7 @@ Differences from the Delta version:
 
 Environment (secret mssql-db-credentials): DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS.
 Spark settings (catalog, S3, event logs, executors) come from spark-defaults.conf of the
-platform (k8s-platform-v2/03-apps/spark-test/spark-connect.yaml, ConfigMap spark-test-defaults).
+platform (k8s-platform-v2/03-apps/spark/spark-connect.yaml, ConfigMap spark-defaults).
 """
 import datetime
 import os

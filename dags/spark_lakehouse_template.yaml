@@ -1,6 +1,6 @@
 # Driver pod of one Spark 4.2.1 job on the lakehouse (Iceberg tables in Gravitino catalog "lakehouse").
 # Rendered by Airflow (Jinja) with the operator's params={...} and run by LakehouseSparkOperator
-# (lakehouse_spark.py) as a KubernetesPodOperator pod in namespace spark-test.
+# (lakehouse_spark.py) as a KubernetesPodOperator pod in namespace spark-jobs.
 #
 # Per-DAG tunables: set them in params={...}; any of them can be overridden for one run by triggering
 # with config, e.g. {"max_executors": 2, "executor_cores": 2}. Defaults below (the "small" size).
@@ -18,27 +18,27 @@
 # {% set min_executors     = params.get('min_executors', 1) %}
 # {% set max_executors     = params.get('max_executors', 1) %}
 #
-# How it runs: the driver is this pod (client mode, service account spark-test-driver); it creates its
+# How it runs: the driver is this pod (client mode, service account spark-driver); it creates its
 # executor pods (owned by this pod, so they go when it goes). The script is loaded from
 # s3a://dags/scripts-airflow/<script> (git-sync mirrors this repo to MinIO bucket dags) with a
-# read-only key. Catalog, executors, event logs (History Server) etc.: ConfigMap spark-test-defaults.
+# read-only key. Catalog, executors, event logs (History Server) etc.: ConfigMap spark-defaults.
 # CPU is requested below the limit so a run never blocks other pods; memory is requested in full.
 # Security: driver and executors run as non-root (uid 1000, user ubuntu in the image), no privilege escalation, all Linux
-# capabilities dropped, seccomp RuntimeDefault (executors via the pod template in spark-test-defaults);
+# capabilities dropped, seccomp RuntimeDefault (executors via the pod template in spark-defaults);
 # secrets only from Kubernetes Secrets; the driver's service account may only manage pods/ConfigMaps
-# in spark-test; MinIO keys are per bucket (dags: read-only); table data uses Gravitino-vended,
+# in spark-jobs; MinIO keys are per bucket (dags: read-only); table data uses Gravitino-vended,
 # short-lived credentials.
 apiVersion: v1
 kind: Pod
 metadata:
   name: "lh-{{ app_name[:26] }}"
-  namespace: spark-test
+  namespace: spark-jobs
   labels:
     app: spark-batch
     spark-role: driver
     lakehouse-job: "{{ app_name[:63] }}"
 spec:
-  serviceAccountName: spark-test-driver
+  serviceAccountName: spark-driver
   restartPolicy: Never
   securityContext:
     runAsNonRoot: true
@@ -74,8 +74,8 @@ spec:
           --conf spark.kubernetes.executor.limit.cores={{ executor_cores }}
           --conf spark.executor.memory={{ executor_memory }}
           --conf spark.executor.memoryOverhead={{ executor_overhead }}
-          --conf spark.hadoop.fs.s3a.bucket.spark-test-logs.access.key=$EVENTLOG_S3_ACCESS_KEY
-          --conf spark.hadoop.fs.s3a.bucket.spark-test-logs.secret.key=$EVENTLOG_S3_SECRET_KEY
+          --conf spark.hadoop.fs.s3a.bucket.spark-event-logs.access.key=$EVENTLOG_S3_ACCESS_KEY
+          --conf spark.hadoop.fs.s3a.bucket.spark-event-logs.secret.key=$EVENTLOG_S3_SECRET_KEY
           --conf spark.hadoop.fs.s3a.bucket.dags.access.key=$DAGS_S3_ACCESS_KEY
           --conf spark.hadoop.fs.s3a.bucket.dags.secret.key=$DAGS_S3_SECRET_KEY
           s3a://dags/scripts-airflow/{{ script }}
@@ -83,10 +83,10 @@ spec:
         - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
         - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}
         # per-bucket MinIO keys (event logs: write; dags: read-only), from Secrets, never logged
-        - {name: EVENTLOG_S3_ACCESS_KEY, valueFrom: {secretKeyRef: {name: spark-test-logs-s3, key: accessKey}}}
-        - {name: EVENTLOG_S3_SECRET_KEY, valueFrom: {secretKeyRef: {name: spark-test-logs-s3, key: secretKey}}}
-        - {name: DAGS_S3_ACCESS_KEY, valueFrom: {secretKeyRef: {name: spark-test-dags-s3, key: accessKey}}}
-        - {name: DAGS_S3_SECRET_KEY, valueFrom: {secretKeyRef: {name: spark-test-dags-s3, key: secretKey}}}
+        - {name: EVENTLOG_S3_ACCESS_KEY, valueFrom: {secretKeyRef: {name: spark-event-logs-s3, key: accessKey}}}
+        - {name: EVENTLOG_S3_SECRET_KEY, valueFrom: {secretKeyRef: {name: spark-event-logs-s3, key: secretKey}}}
+        - {name: DAGS_S3_ACCESS_KEY, valueFrom: {secretKeyRef: {name: spark-dags-s3, key: accessKey}}}
+        - {name: DAGS_S3_SECRET_KEY, valueFrom: {secretKeyRef: {name: spark-dags-s3, key: secretKey}}}
       envFrom:
         - secretRef: {name: mssql-db-credentials}   # SQL Server (NAV, read-only): DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS
       resources:
@@ -97,4 +97,4 @@ spec:
         - {name: spark-defaults, mountPath: /opt/spark/conf/executor-pod-template.yaml, subPath: executor-pod-template.yaml, readOnly: true}
   volumes:
     - name: spark-defaults
-      configMap: {name: spark-test-defaults}
+      configMap: {name: spark-defaults}
