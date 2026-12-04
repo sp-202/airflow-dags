@@ -3,8 +3,8 @@
 # Replaces the write cells of koyla-report.ipynb and logistics_tyre.ipynb (old stack: Delta / Hive).
 #
 # Targets (Iceberg, full rebuild each run, one atomic commit per table):
-#   lakehouse.test.koyla_vehicles     1 row per Koyla truck (EXPLORATION db, "Koyla Energy Limited$Vehicle Master")
-#   lakehouse.test.koyla_limit        1 row per body type: minimum / maximum payload ("...$Vehicle Body Type")
+#   lakehouse.koyla.koyla_vehicles    1 row per Koyla truck (EXPLORATION db, "Koyla Energy Limited$Vehicle Master")
+#   lakehouse.koyla.koyla_limit       1 row per body type: minimum / maximum payload ("...$Vehicle Body Type")
 #   lakehouse.logistics.tyre_module   1 row per tyre history entry (ANRML db, "ANRML$Tyre History" + "ANRML$MAKE")
 #
 # Table and column names are the same as the old Delta tables, so the Superset datasets only change
@@ -152,7 +152,7 @@ def koyla_limit():
         F.col("Maximum Payload").alias("maximum_payload"),
     )
     check(df, "koyla_limit", key="body_type")
-    write_table(df, "test", "koyla_limit")
+    write_table(df, "koyla", "koyla_limit")
 
 
 def tyre_module():

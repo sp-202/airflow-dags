@@ -16,7 +16,7 @@ with DAG(
     'logistics-incremental-data-v1',
     is_paused_upon_creation=False,
     default_args=default_args,
-    description='Logistics -> lakehouse.logistics.raw_data / active_trips / vehicle_master / tyre_module + lakehouse.test.koyla_*, every 3 hrs',
+    description='Logistics -> lakehouse.logistics.raw_data / active_trips / vehicle_master / tyre_module + lakehouse.koyla.koyla_*, every 3 hrs',
     schedule='30 */3 * * *',
     catchup=False,
     max_active_runs=5,
@@ -56,7 +56,7 @@ with DAG(
         },
     )
 
-    # lakehouse.test.koyla_vehicles, lakehouse.test.koyla_limit, lakehouse.logistics.tyre_module
+    # lakehouse.koyla.koyla_vehicles, lakehouse.koyla.koyla_limit, lakehouse.logistics.tyre_module
     logistics_vehicle_tyre = LakehouseSparkOperator(
         task_id='extract_vehicle_tyre_masters',
         application_file="spark_lakehouse_template.yaml",
