@@ -1,7 +1,9 @@
+"""Manual trigger only (as before). lakehouse.dri_db.dri_prod + NAV customers -> lakehouse.dri_db.dri_sales_db (full rebuild)."""
 from airflow.sdk import DAG
-from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKubernetesOperator
 import os
 import pendulum
+
+from lakehouse_spark import LakehouseSparkOperator
 
 default_args = {
     'owner': 'airflow',
@@ -13,22 +15,20 @@ with DAG(
     'DRI-Sales-Data',
     is_paused_upon_creation=False,
     default_args=default_args,
-    description='Load DRI sales data',
+    description='DRI sales -> lakehouse.dri_db.dri_sales_db (full rebuild)',
     schedule=None,
     catchup=False,
-    max_active_runs=5, # <--- ADDED THIS
+    max_active_runs=5,
+    tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:
-
-    submit_job = SparkKubernetesOperator(
+    submit_job = LakehouseSparkOperator(
         task_id='dri_sales_data',
-        namespace='default',
-        application_file="spark_jinja_template.yaml",
+        application_file="spark_lakehouse_template.yaml",
         params={
-            's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
-            'app_name': "dri-sales-data",
-            'application_file_s3': 's3a://dags/scripts/dri_sales_data.py',
+            'app_name': 'dri-sales-data',
+            'script': 'dri_sales_data.py',
             'min_executors': 1,
-            'max_executors': 2,
-        }
+            'max_executors': 1,
+        },
     )

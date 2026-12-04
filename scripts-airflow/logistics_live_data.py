@@ -1,3 +1,6 @@
+# MIGRATED to Spark 4.2.1 + Iceberg (Gravitino catalog "lakehouse") from scripts/logistics_live_data.py.
+# Only the catalog/table names and the writes changed (Delta saveAsTable -> Iceberg writeTo);
+# the business logic is identical to the old script.
 # =============================================================================
 # Logistics Active Trips Pipeline — Full Overwrite (Airflow-triggered every 3hrs)
 # Fetches active/open trips and overwrites the Delta table each run.
@@ -71,7 +74,8 @@ print(f"Connecting to {db_host} as user: {db_user} on database: {db_name}")
 # -----------------------------------------------------------------------------
 # 4. TARGET TABLE CONFIG
 # -----------------------------------------------------------------------------
-TABLE_NAME = "logistics.active_trips"
+CATALOG    = os.getenv("ICEBERG_CATALOG", "lakehouse")
+TABLE_NAME = f"{CATALOG}.logistics.active_trips"
 
 # -----------------------------------------------------------------------------
 # 5. CAPTURE PIPELINE RUN TIMESTAMP (UTC, millisecond precision)
@@ -463,16 +467,18 @@ final_df = trips.select([
 # -----------------------------------------------------------------------------
 # 15. FULL OVERWRITE INTO DELTA TABLE
 # -----------------------------------------------------------------------------
-spark.sql("CREATE SCHEMA IF NOT EXISTS logistics")
+spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {CATALOG}.logistics")
 
 print(f"Overwriting {TABLE_NAME} with {total_count:,} active trips...")
 
 (
-    final_df.write
-    .format("delta")
-    .mode("overwrite")
-    .option("overwriteSchema", "true")
-    .saveAsTable(TABLE_NAME)
+    final_df.writeTo(TABLE_NAME)
+    .using("iceberg")
+    .tableProperty("format-version", "2")
+    .tableProperty("write.parquet.compression-codec", "zstd")
+    .option("snapshot-property.job", "logistics_live_data")
+    .option("snapshot-property.run_id", run_id)
+    .createOrReplace()
 )
 
 print(f"✅ Overwrite complete — {total_count:,} rows written to {TABLE_NAME}")

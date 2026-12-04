@@ -1,3 +1,6 @@
+# MIGRATED to Spark 4.2.1 + Iceberg (Gravitino catalog "lakehouse") from scripts/dri_sales_customer_wise.py.
+# Only the catalog/table names and the writes changed (Delta saveAsTable -> Iceberg writeTo);
+# the business logic is identical to the old script.
 import os
 import datetime
 from pyspark.sql import SparkSession
@@ -65,8 +68,9 @@ spark = SparkSession.builder \
 WAT_TZ = "Africa/Lagos"
 spark.conf.set("spark.sql.session.timeZone", WAT_TZ)
 
-source_table = "nav_raw_data.raw_data"
-table_name = "nav_gold.dri_sales_customer_wise"
+CATALOG = os.getenv("ICEBERG_CATALOG", "lakehouse")
+source_table = f"{CATALOG}.nav_raw_data.raw_data"
+table_name = f"{CATALOG}.nav_gold.dri_sales_customer_wise"
 
 FINES_ITEMS = ["FGDRIFNDF1101"]
 LUMPS_ITEMS = ["FGDRIGRDG1101", "FGDRIGRDG1102", "FGDRIGRDG1104"]
@@ -75,7 +79,7 @@ DRI_ITEMS = FINES_ITEMS + LUMPS_ITEMS
 print(f"Connecting to {db_host} as user: {db_user} on database: {db_name}")
 
 # --- SCHEMA + TABLE-EXISTENCE CHECK ---
-spark.sql("CREATE SCHEMA IF NOT EXISTS nav_gold")
+spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {CATALOG}.nav_gold")
 
 table_exists = False
 try:
@@ -173,11 +177,13 @@ if row_count == 0:
 elif not table_exists:
     print(f"Performing full initial load ({row_count:,} rows)...")
     (
-        incremental_final_df.write
-        .format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .saveAsTable(table_name)
+        incremental_final_df.writeTo(table_name)
+        .using("iceberg")
+        .tableProperty("format-version", "2")
+        .tableProperty("write.parquet.compression-codec", "zstd")
+        .option("snapshot-property.job", "dri_sales_customer_wise")
+        .option("snapshot-property.run_id", run_id)
+        .create()
     )
     print(f"✅ Initial load complete — {row_count:,} rows written to {table_name}")
 else:

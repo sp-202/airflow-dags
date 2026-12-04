@@ -1,3 +1,6 @@
+# MIGRATED to Spark 4.2.1 + Iceberg (Gravitino catalog "lakehouse") from scripts/inventory_price_stock_medallion.py.
+# Only the namespaces (lakehouse.inventory_bronze / lakehouse.inventory_gold) and the two write helpers
+# (save, save_stock_snapshot) changed; every query and transformation is identical to the old script.
 # =============================================================================
 # Inventory Pipeline - Item Price, Consumption & Stock (ANRML)   (Airflow-triggered, spark-submit)
 # Daily FULL rebuild: SQL Server (NAV, SELECT only) -> Delta bronze / gold -> validation.
@@ -100,7 +103,8 @@ print(f"Connecting to {db_host} as user: {db_user} on database: {db_name}")
 # -----------------------------------------------------------------------------
 # 4. TARGET TABLE CONFIG + RUN CONTEXT
 # -----------------------------------------------------------------------------
-BRONZE, GOLD = "inventory_bronze", "inventory_gold"
+CATALOG = os.getenv("ICEBERG_CATALOG", "lakehouse")
+BRONZE, GOLD = f"{CATALOG}.inventory_bronze", f"{CATALOG}.inventory_gold"
 SNAPSHOT_TABLE = "stock_snapshot_daily"
 WRITE_TO_DELTA = os.getenv("WRITE_TO_DELTA", "1") == "1"
 
@@ -146,19 +150,17 @@ def read_nav(sql: str) -> DataFrame:
 
 
 def save(df: DataFrame, full: str, files: int = 2) -> int:
+    """Full rebuild of one table as a single atomic Iceberg commit (createOrReplace keeps the table's
+    history and swaps the schema when the columns changed; readers never see a half-written table)."""
     if not WRITE_TO_DELTA:
         return df.count()
-    spark.sql(f"CREATE SCHEMA IF NOT EXISTS {full.split('.')[0]}")
-    w = df.coalesce(files).write.format("delta").mode("overwrite")
-    # overwriteSchema only when the columns really changed: with the Hive metastore every schema overwrite
-    # makes Spark alter the table definition ("Could not alter schema ... in a Hive compatible way" warning)
-    if spark.catalog.tableExists(full):
-        old = [(f.name, f.dataType.simpleString()) for f in spark.read.table(full).schema]
-        new = [(f.name, f.dataType.simpleString()) for f in df.schema]
-        if old != new:
-            print(f"  [schema] {full}: columns changed -> overwriteSchema", flush=True)
-            w = w.option("overwriteSchema", "true")
-    w.saveAsTable(full)
+    spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {full.rsplit('.', 1)[0]}")
+    (df.coalesce(files).writeTo(full).using("iceberg")
+       .tableProperty("format-version", "2")
+       .tableProperty("write.parquet.compression-codec", "zstd")
+       .option("snapshot-property.job", "inventory_price_stock_medallion")
+       .option("snapshot-property.run_id", RUN_ID)
+       .createOrReplace())
     return spark.read.table(full).count()
 
 
@@ -819,14 +821,22 @@ def save_stock_snapshot() -> int:
     full = f"{GOLD}.{SNAPSHOT_TABLE}"
     if not WRITE_TO_DELTA:
         return snap.count()
-    w = snap.coalesce(1).write.format("delta").partitionBy("snapshot_date")
-    if spark.catalog.tableExists(full) and "location_code" in spark.read.table(full).columns:
-        # 30-Nov-2026: switched from item x location to item-wise stock -> restart the snapshot with the new layout
-        w.mode("overwrite").option("overwriteSchema", "true").saveAsTable(full)
-    elif spark.catalog.tableExists(full):
-        w.mode("overwrite").option("replaceWhere", f"snapshot_date = DATE'{RUN['as_of']}'").saveAsTable(full)
+    snap = snap.coalesce(1)
+    if spark.catalog.tableExists(full) and "location_code" not in spark.read.table(full).columns:
+        # replace only today's partition (dynamic partition overwrite), keep every other day
+        (snap.writeTo(full)
+             .option("snapshot-property.job", "inventory_price_stock_medallion")
+             .option("snapshot-property.run_id", RUN_ID)
+             .overwritePartitions())
     else:
-        w.mode("overwrite").saveAsTable(full)
+        # first run (or the pre-30-Nov-2026 item x location layout): (re)create, partitioned per day
+        spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {full.rsplit('.', 1)[0]}")
+        (snap.writeTo(full).using("iceberg").partitionedBy(F.col("snapshot_date"))
+             .tableProperty("format-version", "2")
+             .tableProperty("write.parquet.compression-codec", "zstd")
+             .option("snapshot-property.job", "inventory_price_stock_medallion")
+             .option("snapshot-property.run_id", RUN_ID)
+             .createOrReplace())
     return spark.read.table(full).filter(F.col("snapshot_date") == today()).count()
 
 

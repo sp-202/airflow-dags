@@ -1,7 +1,9 @@
+"""Triggered by master_orchestrator_pipeline_v1_*. NAV Daily Production Details -> lakehouse.nav_raw_data.manual_data (incremental MERGE)."""
 from airflow.sdk import DAG
-from airflow.providers.cncf.kubernetes.operators.spark_kubernetes import SparkKubernetesOperator
 import os
 import pendulum
+
+from lakehouse_spark import LakehouseSparkOperator
 
 default_args = {
     'owner': 'airflow',
@@ -13,22 +15,20 @@ with DAG(
     'spark-manual-nav-data-v1',
     is_paused_upon_creation=False,
     default_args=default_args,
-    description='Load incremental data extract from MS-SQL database',
+    description='NAV Daily Production Details -> lakehouse.nav_raw_data.manual_data (incremental MERGE)',
     schedule=None,
     catchup=False,
-    max_active_runs=5, # <--- ADDED THIS
+    max_active_runs=5,
+    tags=['lakehouse'],
     template_searchpath=[os.path.dirname(__file__)],
 ) as dag:
-
-    submit_job = SparkKubernetesOperator(
+    submit_job = LakehouseSparkOperator(
         task_id='extract_incremantal_data',
-        namespace='default',
-        application_file="spark_jinja_template.yaml",
+        application_file="spark_lakehouse_template.yaml",
         params={
-            's3_endpoint': 'http://minio.default.svc.cluster.local:9000',
-            'app_name': "spark-manual-nav-data",
-            'application_file_s3': 's3a://dags/scripts/ingest_manual_entry.py',
+            'app_name': 'spark-manual-nav-data',
+            'script': 'ingest_manual_entry.py',
             'min_executors': 1,
-            'max_executors': 2,
-        }
+            'max_executors': 1,
+        },
     )

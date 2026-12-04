@@ -1,3 +1,6 @@
+# MIGRATED to Spark 4.2.1 + Iceberg (Gravitino catalog "lakehouse") from scripts/logistics_data.py.
+# Only the catalog/table names and the writes changed (Delta saveAsTable -> Iceberg writeTo);
+# the business logic is identical to the old script.
 # =============================================================================
 # Logistics TAT Pipeline — Incremental Load (Airflow-triggered)
 # Tracks new/updated trips via trip_closing_time watermark and merges into
@@ -73,7 +76,8 @@ print(f"Connecting to {db_host} as user: {db_user} on database: {db_name}")
 # -----------------------------------------------------------------------------
 # 4. TARGET TABLE CONFIG
 # -----------------------------------------------------------------------------
-TABLE_NAME = "logistics.raw_data"
+CATALOG    = os.getenv("ICEBERG_CATALOG", "lakehouse")
+TABLE_NAME = f"{CATALOG}.logistics.raw_data"
 MERGE_KEY  = "trip_no"
 
 # Timezone constant — SQL Server stores UTC, business operates in WAT (UTC+1)
@@ -147,7 +151,7 @@ def enrich_with_item(df, item_lookup):
 #    After this block, the table ALWAYS has item_description & uom columns,
 #    so the MERGE in Step 12 works without any schema mismatch.
 # -----------------------------------------------------------------------------
-spark.sql("CREATE SCHEMA IF NOT EXISTS logistics")
+spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {CATALOG}.logistics")
 
 table_exists       = False
 needs_backfill     = False
@@ -197,11 +201,13 @@ if needs_backfill:
     print(f"Rewriting {backfill_count:,} existing rows with item_description & uom...")
 
     (
-        backfilled_df.write
-        .format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .saveAsTable(TABLE_NAME)
+        backfilled_df.writeTo(TABLE_NAME)
+        .using("iceberg")
+        .tableProperty("format-version", "2")
+        .tableProperty("write.parquet.compression-codec", "zstd")
+        .option("snapshot-property.job", "logistics_data")
+        .option("snapshot-property.run_id", run_id)
+        .createOrReplace()
     )
 
     print(f"✅ Backfill complete — {backfill_count:,} rows rewritten to {TABLE_NAME}")
@@ -505,11 +511,13 @@ incremental_final_df = (
 if not table_exists:
     print("Performing initial full load...")
     (
-        incremental_final_df.write
-        .format("delta")
-        .mode("overwrite")
-        .option("overwriteSchema", "true")
-        .saveAsTable(TABLE_NAME)
+        incremental_final_df.writeTo(TABLE_NAME)
+        .using("iceberg")
+        .tableProperty("format-version", "2")
+        .tableProperty("write.parquet.compression-codec", "zstd")
+        .option("snapshot-property.job", "logistics_data")
+        .option("snapshot-property.run_id", run_id)
+        .createOrReplace()
     )
     print(f"✅ Initial load complete — {incremental_final_df.count():,} rows written to {TABLE_NAME}")
 

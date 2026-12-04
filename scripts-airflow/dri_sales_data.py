@@ -1,3 +1,6 @@
+# MIGRATED to Spark 4.2.1 + Iceberg (Gravitino catalog "lakehouse") from scripts/dri_sales_data.py.
+# Only the catalog/table names and the writes changed (Delta saveAsTable -> Iceberg writeTo);
+# the business logic is identical to the old script.
 import os
 import datetime
 import uuid
@@ -55,7 +58,8 @@ customer_df = spark.read.jdbc(
 # customer_df.show()
 
 # dri_prod table (pre-filtered to DRI items; built by ingest_dri_data.py)
-nav_table = "dri_db.dri_prod"
+CATALOG = os.getenv("ICEBERG_CATALOG", "lakehouse")
+nav_table = f"{CATALOG}.dri_db.dri_prod"
 
 raw_sales_data = spark.sql(f"SELECT * from {nav_table}") \
                       .filter((F.col("department_name") == "DRI") & (F.col("entry_type_desc") == "Sale"))
@@ -92,18 +96,21 @@ dri_sales_data_df = final_spark_df.select(required_columns) \
     .withColumnRenamed("Name", "name") \
     .withColumnRenamed("Address", "address")
 
-target_s3_path = "s3a://dri-sales-data/bronze/dri_sales"
-target_table = "dri_db.dri_sales_db"
+target_table = f"{CATALOG}.dri_db.dri_sales_db"
 
-print(f"Saving processed DRI Sales data to: {target_s3_path}")
+print(f"Saving processed DRI Sales data to: {target_table}")
 
-spark.sql("CREATE SCHEMA IF NOT EXISTS dri_db")
+spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {CATALOG}.dri_db")
 
 (
-    dri_sales_data_df.write
-    .format("delta")
-    .mode("overwrite")
-    .option("path", target_s3_path)
-    .option("overwriteSchema", "true") 
-    .saveAsTable(target_table)
+    dri_sales_data_df.writeTo(target_table)
+    .using("iceberg")
+    .tableProperty("format-version", "2")
+    .tableProperty("write.parquet.compression-codec", "zstd")
+    .option("snapshot-property.job", "dri_sales_data")
+    .option("snapshot-property.run_id", run_id)
+    .createOrReplace()
 )
+
+print(f"DRI sales data written to {target_table}")
+spark.stop()
