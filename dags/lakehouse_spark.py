@@ -33,6 +33,12 @@ class LakehouseSparkOperator(KubernetesPodOperator):
         kwargs.setdefault("get_logs", True)
         kwargs.setdefault("log_events_on_failure", True)
         kwargs.setdefault("on_finish_action", "delete_pod")
+        # Airflow pool spark_jobs (6 slots, created by k8s-platform-v2/03-apps/deploy-airflow.sh) keeps the
+        # running Spark jobs inside the spark-jobs quota (10 CPU / 24Gi requested): a small job takes
+        # 1 slot (1.5 CPU, 4Gi), a large one 4 (inventory: 3 CPU, 16Gi). Extra tasks wait queued
+        # instead of failing with "exceeded quota" when their executors are refused.
+        kwargs.setdefault("pool", "spark_jobs")
+        kwargs.setdefault("pool_slots", 1)
         kwargs.setdefault("startup_timeout_seconds", 900)   # waits for room in the quota / on the node
         kwargs.setdefault("retries", 1)                     # jobs are idempotent (MERGE / overwrite)
         kwargs.setdefault("retry_delay", timedelta(minutes=5))

@@ -25,6 +25,7 @@ with DAG(
 ) as dag:
     submit_job = LakehouseSparkOperator(
         task_id='extract_inventory_item_stock_pipeline',
+        pool_slots=4,   # large run: driver 2 cores / 4Gi + 2 executors x 6Gi (see lakehouse_spark.py)
         application_file="spark_lakehouse_template.yaml",
         params={
             'app_name': 'spark-inventory-item-stock-v1',
