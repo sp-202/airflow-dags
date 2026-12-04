@@ -138,7 +138,7 @@ def koyla_vehicles():
          .alias("engine_type"),
     )
     check(df, "koyla_vehicles", key="vehicle_no")
-    write_table(df, "test", "koyla_vehicles")
+    write_table(df, "koyla", "koyla_vehicles")
 
 
 def koyla_limit():
