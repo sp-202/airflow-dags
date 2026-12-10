@@ -18,7 +18,24 @@ Differences from the Delta version:
   - the table is partitioned by month(posting_date); readers need no change
   - commits carry spark.app.id (and job / run_id on the initial load) for change tracking
 
+Heavy equipment / vehicle (added 2026-12-10):
+  NAV keeps the heavy-equipment code an IR is raised for as a dimension, not as a ledger column
+  (ILE [Vehicle No_] is empty for issues). G/L Setup: Shortcut Dimension 7 = HEAVYEQE,
+  Shortcut Dimension 8 = VEHICLE. Shortcut dims 3-8 are not stored on the ILE, so they are read
+  from [Dimension Set Entry] by Dimension Set ID -> columns heavy_equipment_code/_name,
+  vehicle_code/_name.
+  - Schema evolution: columns the table lacks are added with ALTER TABLE ADD COLUMNS before the
+    MERGE, and every batch is aligned to the table schema (by name, target types, NULL for columns
+    the batch does not have). A type change that could lose data stops the job.
+  - Backfill: a Dimension Set ID always means the same dimension combination in NAV, so old rows
+    are filled in place by one MERGE on dimension_set_id (only rows whose values differ are
+    touched). It runs once (table property nav.dims.backfill=<version>) or when
+    BACKFILL_DIMENSIONS=1. Undo: CALL lakehouse.system.rollback_to_snapshot(...) to the snapshot
+    before it. No reload from SQL Server and nothing deleted on MinIO.
+
 Environment (secret mssql-db-credentials): DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS.
+Optional: WRITE_TO_LAKEHOUSE (1/0, default 1; 0 = read, build and check only, no writes)
+          BACKFILL_DIMENSIONS (auto/1/0, default auto = only if not done yet for DIMS_VERSION)
 Spark settings (catalog, S3, event logs, executors) come from spark-defaults.conf of the
 platform (k8s-platform-v2/03-apps/spark/spark-connect.yaml, ConfigMap spark-defaults).
 """
@@ -29,6 +46,7 @@ import sys
 from pyspark import StorageLevel
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
+from pyspark.sql import types as T
 from pyspark.sql.functions import broadcast, col, when
 
 JOB = "nav_raw_data"
@@ -44,6 +62,15 @@ WAT_TZ = "Africa/Lagos"
 TIMESTAMP_COLS = ["posting_date", "document_date", "expiration_date"]
 
 FULL_LOAD_PARTITIONS = int(os.getenv("FULL_LOAD_PARTITIONS", "8"))
+WRITE = os.getenv("WRITE_TO_LAKEHOUSE", "1") == "1"
+BACKFILL_MODE = os.getenv("BACKFILL_DIMENSIONS", "auto").lower()
+
+# NAV dimension code -> column prefix. G/L Setup: Shortcut Dimension 7 / 8.
+EXTRA_DIMS = {"HEAVYEQE": "heavy_equipment", "VEHICLE": "vehicle"}
+DIM_COLS = [f"{p}_{s}" for p in EXTRA_DIMS.values() for s in ("code", "name")]
+# Bump when EXTRA_DIMS changes, so the next run backfills the old rows again.
+DIMS_VERSION = "1:" + ",".join(sorted(EXTRA_DIMS))
+BACKFILL_PROP = "nav.dims.backfill"
 
 
 # --- 1. credentials -------------------------------------------------------------------------
@@ -195,11 +222,34 @@ process_center_df = spark.read.jdbc(
     properties=jdbc_props,
 )
 
-# --- 7. fact + dimensions (same columns as the Delta table) ---------------------------------
+
+# Heavy equipment / vehicle dimensions (Shortcut Dim 7 / 8), one row per Dimension Set ID.
+# Small (tens of thousands of rows): read in full every run, reused by the batch and the backfill.
+dim_pivot = ",\n".join(
+    f"""        MAX(CASE WHEN dse.[Dimension Code] = '{code}' THEN dse.[Dimension Value Code] END) AS {prefix}_code,
+        MAX(CASE WHEN dse.[Dimension Code] = '{code}' THEN NULLIF(LTRIM(RTRIM(dv.[Name])), '') END) AS {prefix}_name"""
+    for code, prefix in EXTRA_DIMS.items()
+)
+dim_codes = ", ".join(f"'{c}'" for c in EXTRA_DIMS)
+dims_df = spark.read.jdbc(
+    url=jdbc_url,
+    table=f"""(
+        SELECT dse.[Dimension Set ID] AS dimension_set_id,
+{dim_pivot}
+        FROM [dbo].[ANRML$Dimension Set Entry] dse
+        LEFT JOIN [dbo].[ANRML$Dimension Value] dv
+            ON dv.[Dimension Code] = dse.[Dimension Code] AND dv.[Code] = dse.[Dimension Value Code]
+        WHERE dse.[Dimension Code] IN ({dim_codes})
+        GROUP BY dse.[Dimension Set ID]) d""",
+    properties=jdbc_props,
+).persist(StorageLevel.MEMORY_AND_DISK)
+
+# --- 7. fact + dimensions -------------------------------------------------------------------
 final_df = (
     ledger_df
     .join(broadcast(item_df), on="item_no", how="left")
     .join(broadcast(process_center_df), on="process_center_code", how="left")
+    .join(broadcast(dims_df), on="dimension_set_id", how="left")
     .withColumn(
         "entry_type_desc",
         when(col("entry_type") == 0, "Purchase")
@@ -215,50 +265,181 @@ final_df = (
     )
 )
 
-# --- 8. write -------------------------------------------------------------------------------
+# --- 8. checks (exit 1 without writing if one fails) ----------------------------------------
 row_count = ledger_df.count()
+dims_rows = dims_df.count()
+dims_sets = dims_df.select("dimension_set_id").distinct().count()
+failed = []
+if dims_rows != dims_sets:
+    failed.append(f"dimension rows not unique per dimension_set_id ({dims_rows} rows, {dims_sets} ids)")
+final_count = final_df.count() if row_count else 0
+if final_count != row_count:
+    failed.append(f"joins changed the row count ({row_count:,} ledger rows -> {final_count:,})")
+print(f"Batch: {row_count:,} ledger rows; dimension sets with {'/'.join(EXTRA_DIMS)}: {dims_sets:,}")
+if row_count:
+    cov = final_df.agg(*[F.count(c).alias(c) for c in DIM_COLS if c.endswith("_code")]).first().asDict()
+    print("  batch rows with a dimension code: " + ", ".join(f"{k}={v:,}" for k, v in cov.items()))
+if failed:
+    for f in failed:
+        print(f"CHECK FAILED: {f}")
+    sys.exit(1)
 
-if row_count == 0:
-    print("No new records in SQL Server. Nothing to write.")
-elif not table_exists:
-    print(f"Full initial load: {row_count:,} rows -> {TABLE}")
-    writer = (
-        final_df.writeTo(TABLE)
-        .using("iceberg")
-        .partitionedBy(F.months("posting_date"))
-        .tableProperty("format-version", "2")
-        .tableProperty("write.parquet.compression-codec", "zstd")
-        .tableProperty("write.distribution-mode", "hash")
-        .tableProperty("comment", "NAV Item Ledger Entry + item/process-center dims (bronze)")
-    )
-    for k, v in COMMIT_TAGS.items():
-        writer = writer.option(k, v)
-    writer.create()
-    print(f"Initial load complete: {row_count:,} rows written to {TABLE}")
+
+# --- 9. schema evolution helpers ------------------------------------------------------------
+INTEGRAL = (T.ByteType, T.ShortType, T.IntegerType, T.LongType)
+
+
+def safe_cast(src, tgt):
+    """True if casting a src column to the table's tgt type cannot lose data."""
+    if src == tgt or isinstance(tgt, T.StringType):
+        return True
+    if isinstance(src, INTEGRAL) and isinstance(tgt, (T.LongType, T.DoubleType, T.DecimalType)):
+        return not isinstance(tgt, T.DecimalType) or tgt.precision - tgt.scale >= 19
+    if isinstance(src, INTEGRAL) and isinstance(tgt, INTEGRAL):
+        return INTEGRAL.index(type(tgt)) >= INTEGRAL.index(type(src))
+    if isinstance(src, T.DecimalType) and isinstance(tgt, T.DecimalType):
+        return tgt.scale >= src.scale and tgt.precision - tgt.scale >= src.precision - src.scale
+    return False
+
+
+def schema_plan(src_schema, tgt_schema):
+    tgt = {f.name: f.dataType for f in tgt_schema}
+    src_names = {f.name for f in src_schema}
+    add = [f for f in src_schema if f.name not in tgt]
+    missing = [n for n in tgt if n not in src_names]
+    casts = [(f.name, f.dataType, tgt[f.name]) for f in src_schema if f.name in tgt and f.dataType != tgt[f.name]]
+    unsafe = [c for c in casts if not safe_cast(c[1], c[2])]
+    return add, missing, casts, unsafe
+
+
+def align(df, tgt_schema):
+    """The batch in the table's column order and types; NULL for columns the batch does not have."""
+    return df.select([
+        (col(f.name).cast(f.dataType) if f.name in df.columns else F.lit(None).cast(f.dataType)).alias(f.name)
+        for f in tgt_schema
+    ])
+
+
+def table_props():
+    return {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {TABLE}").collect()}
+
+
+def last_snapshot():
+    r = spark.sql(f"SELECT snapshot_id FROM {TABLE}.snapshots ORDER BY committed_at DESC LIMIT 1").first()
+    return r[0] if r else None
+
+
+DIFF_COND = " OR ".join(f"NOT (t.{c} <=> s.{c})" for c in DIM_COLS)
+
+
+# --- 10. write ------------------------------------------------------------------------------
+if not table_exists:
+    if not WRITE:
+        print(f"WRITE_TO_LAKEHOUSE=0 -> would create {TABLE} with {row_count:,} rows. Nothing written.")
+    elif row_count == 0:
+        print("No records in SQL Server. Nothing to write.")
+    else:
+        print(f"Full initial load: {row_count:,} rows -> {TABLE}")
+        writer = (
+            final_df.writeTo(TABLE)
+            .using("iceberg")
+            .partitionedBy(F.months("posting_date"))
+            .tableProperty("format-version", "2")
+            .tableProperty("write.parquet.compression-codec", "zstd")
+            .tableProperty("write.distribution-mode", "hash")
+            .tableProperty("comment", "NAV Item Ledger Entry + item/process-center/heavy-equipment/vehicle dims (bronze)")
+            .tableProperty(BACKFILL_PROP, DIMS_VERSION)  # rows are complete, no backfill needed
+        )
+        for k, v in COMMIT_TAGS.items():
+            writer = writer.option(k, v)
+        writer.create()
+        print(f"Initial load complete: {row_count:,} rows written to {TABLE}")
 else:
-    final_df.createOrReplaceTempView("incremental_batch")
-    # Iceberg MERGE (row-level, copy-on-write).
-    spark.sql(f"""
-        MERGE INTO {TABLE} AS target
-        USING incremental_batch AS updates
-        ON target.entry_no = updates.entry_no
-        WHEN MATCHED THEN UPDATE SET *
-        WHEN NOT MATCHED THEN INSERT *
-    """)
-    print(f"Merge complete: {row_count:,} records upserted into {TABLE}")
+    # 10a. schema divergence: the batch may have columns the table lacks (new ones) and the table
+    # may have columns the batch lacks (kept, filled with NULL for new rows).
+    add, missing, casts, unsafe = schema_plan(final_df.schema, spark.table(TABLE).schema)
+    for f in add:
+        print(f"  schema: new column {f.name} {f.dataType.simpleString()} -> ADD COLUMN")
+    for n in missing:
+        print(f"  schema: table column {n} not in the batch -> NULL for new rows")
+    for n, s, t in casts:
+        print(f"  schema: {n} {s.simpleString()} -> table type {t.simpleString()}{'' if safe_cast(s, t) else '  (UNSAFE)'}")
+    if unsafe:
+        print("CHECK FAILED: type change(s) that could lose data; change the table on purpose first. Nothing written.")
+        sys.exit(1)
+
+    props = table_props()
+    do_backfill = BACKFILL_MODE == "1" or (BACKFILL_MODE == "auto" and props.get(BACKFILL_PROP) != DIMS_VERSION)
+    dims_df.createOrReplaceTempView("nav_dims")
+    if do_backfill:
+        if add:  # columns not there yet: every row with a matching dimension set gets filled
+            todo = spark.sql(f"SELECT COUNT(*) FROM {TABLE} t JOIN nav_dims s "
+                             f"ON t.dimension_set_id = s.dimension_set_id").first()[0]
+        else:
+            todo = spark.sql(f"SELECT COUNT(*) FROM {TABLE} t JOIN nav_dims s "
+                             f"ON t.dimension_set_id = s.dimension_set_id AND ({DIFF_COND})").first()[0]
+        print(f"Backfill ({BACKFILL_MODE}, {BACKFILL_PROP}={props.get(BACKFILL_PROP)} -> {DIMS_VERSION}): "
+              f"{todo:,} existing rows to fill")
+    else:
+        print(f"Backfill skipped ({BACKFILL_MODE}, {BACKFILL_PROP}={props.get(BACKFILL_PROP)})")
+
+    if not WRITE:
+        print("WRITE_TO_LAKEHOUSE=0 -> checks only. Nothing written.")
+    else:
+        if add:
+            cols = ", ".join(f"{f.name} {f.dataType.simpleString()}" for f in add)
+            spark.sql(f"ALTER TABLE {TABLE} ADD COLUMNS ({cols})")
+            spark.sql(f"REFRESH TABLE {TABLE}")
+            print(f"Added columns: {cols}")
+
+        # 10b. backfill old rows in place (one commit; only rows whose values differ are touched)
+        if do_backfill:
+            before = last_snapshot()
+            print(f"Backfill: snapshot before = {before} (rollback target)")
+            sets = ", ".join(f"{c} = s.{c}" for c in DIM_COLS)
+            spark.sql(f"""
+                MERGE INTO {TABLE} AS t
+                USING nav_dims AS s
+                ON t.dimension_set_id = s.dimension_set_id AND ({DIFF_COND})
+                WHEN MATCHED THEN UPDATE SET {sets}
+            """)
+            left = spark.sql(f"SELECT COUNT(*) FROM {TABLE} t JOIN nav_dims s "
+                             f"ON t.dimension_set_id = s.dimension_set_id AND ({DIFF_COND})").first()[0]
+            if left:
+                print(f"CHECK FAILED: {left:,} rows still differ after the backfill. "
+                      f"Roll back with CALL {CATALOG}.system.rollback_to_snapshot('nav_raw_data.raw_data', {before})")
+                sys.exit(1)
+            spark.sql(f"ALTER TABLE {TABLE} SET TBLPROPERTIES ('{BACKFILL_PROP}' = '{DIMS_VERSION}')")
+            print("Backfill complete, all rows match the NAV dimension sets.")
+
+        # 10c. incremental batch
+        if row_count == 0:
+            print("No new records in SQL Server. Nothing to merge.")
+        else:
+            align(final_df, spark.table(TABLE).schema).createOrReplaceTempView("incremental_batch")
+            # Iceberg MERGE (row-level, copy-on-write). The batch now has exactly the table's columns.
+            spark.sql(f"""
+                MERGE INTO {TABLE} AS target
+                USING incremental_batch AS updates
+                ON target.entry_no = updates.entry_no
+                WHEN MATCHED THEN UPDATE SET *
+                WHEN NOT MATCHED THEN INSERT *
+            """)
+            print(f"Merge complete: {row_count:,} records upserted into {TABLE}")
 
 ledger_df.unpersist()
+dims_df.unpersist()
 
-# --- 9. what changed (change tracking) ------------------------------------------------------
-if row_count:
+# --- 11. what changed (change tracking) -----------------------------------------------------
+if WRITE and spark.catalog.tableExists(TABLE):
     spark.sql(f"""
         SELECT committed_at, snapshot_id, operation, summary['spark.app.id'] AS spark_app,
                summary['added-records']   AS added,
                summary['deleted-records'] AS deleted,
                summary['total-records']   AS total
-        FROM {TABLE}.snapshots ORDER BY committed_at DESC LIMIT 3
+        FROM {TABLE}.snapshots ORDER BY committed_at DESC LIMIT 4
     """).show(truncate=False)
 
 print("Timezone stored : WAT (Africa/Lagos)")
-print("Incremental load completed successfully.")
+print("Incremental load completed successfully." if WRITE else "Check run finished (nothing written).")
 spark.stop()
