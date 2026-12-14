@@ -33,9 +33,25 @@ Heavy equipment / vehicle (added 2026-12-10):
     BACKFILL_DIMENSIONS=1. Undo: CALL lakehouse.system.rollback_to_snapshot(...) to the snapshot
     before it. No reload from SQL Server and nothing deleted on MinIO.
 
+Project approval + corrected rows (added 2026-12-14):
+  - Dimension PROJECTAPPROVAL (G/L Setup Shortcut Dimension 4) -> project_approval_dim_code/_name.
+    ILE [Project Approval Name] (column project_approval_name) is a different field, always empty.
+  - NAV edits posted ledger rows in place ("Correct Dimensions" moves an issue to another
+    department / process center / dimension set; applications change Remaining Quantity). The
+    entry_no watermark never re-read those (Nov-2026: 19 diesel issues, 2,265 L, still under MINING
+    in the lakehouse after NAV moved them to PROJECT). The SQL Server rowversion [timestamp] is now
+    stored as row_version; each run reads entry_no > MAX(entry_no) OR rowversion > MAX(row_version)
+    and the MERGE updates the changed rows. The watermark is MIN_ACTIVE_ROWVERSION()-1 taken
+    before the read (table property nav.rowversion.watermark), so edits made during a run are not lost.
+  - Full resync: while the table has no row_version yet (or RESYNC_ALL=1) every ledger row is
+    re-read (parallel by entry_no) and merged once. It replaces the dimension backfill in that run.
+    The snapshot before the merge is printed as the rollback target.
+  - Check: entry_no must be unique in the batch.
+
 Environment (secret mssql-db-credentials): DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASS.
 Optional: WRITE_TO_LAKEHOUSE (1/0, default 1; 0 = read, build and check only, no writes)
           BACKFILL_DIMENSIONS (auto/1/0, default auto = only if not done yet for DIMS_VERSION)
+          RESYNC_ALL (auto/1/0, default auto = full re-read only while row_version is missing)
 Spark settings (catalog, S3, event logs, executors) come from spark-defaults.conf of the
 platform (k8s-platform-v2/03-apps/spark/spark-connect.yaml, ConfigMap spark-defaults).
 """
@@ -64,13 +80,19 @@ TIMESTAMP_COLS = ["posting_date", "document_date", "expiration_date"]
 FULL_LOAD_PARTITIONS = int(os.getenv("FULL_LOAD_PARTITIONS", "8"))
 WRITE = os.getenv("WRITE_TO_LAKEHOUSE", "1") == "1"
 BACKFILL_MODE = os.getenv("BACKFILL_DIMENSIONS", "auto").lower()
+# Re-read every ledger row once (auto = only while the table has no row_version yet).
+RESYNC_MODE = os.getenv("RESYNC_ALL", "auto").lower()
 
-# NAV dimension code -> column prefix. G/L Setup: Shortcut Dimension 7 / 8.
-EXTRA_DIMS = {"HEAVYEQE": "heavy_equipment", "VEHICLE": "vehicle"}
+# NAV dimension code -> column prefix. G/L Setup: Shortcut Dimension 4 / 7 / 8.
+# (ILE [Project Approval Name] is a separate, always-empty field; the project approval an issue is
+#  booked against lives in dimension PROJECTAPPROVAL -> project_approval_dim_code/_name.)
+EXTRA_DIMS = {"HEAVYEQE": "heavy_equipment", "VEHICLE": "vehicle", "PROJECTAPPROVAL": "project_approval_dim"}
 DIM_COLS = [f"{p}_{s}" for p in EXTRA_DIMS.values() for s in ("code", "name")]
 # Bump when EXTRA_DIMS changes, so the next run backfills the old rows again.
 DIMS_VERSION = "1:" + ",".join(sorted(EXTRA_DIMS))
 BACKFILL_PROP = "nav.dims.backfill"
+# SQL Server rowversion captured before the last successful read: the next run re-reads rows changed after it.
+ROWVERSION_PROP = "nav.rowversion.watermark"
 
 
 # --- 1. credentials -------------------------------------------------------------------------
@@ -111,12 +133,26 @@ print(f"Connecting to {db_host} as user {db_user} on database {db_name}")  # nev
 spark.sql(f"CREATE NAMESPACE IF NOT EXISTS {NAMESPACE}")
 table_exists = spark.catalog.tableExists(TABLE)
 
+last_row_version = None
 if table_exists:
     last_entry_no = spark.sql(f"SELECT MAX(entry_no) FROM {TABLE}").first()[0] or 0
-    print(f"Target table exists, incremental MERGE. Watermark entry_no={last_entry_no}")
+    if "row_version" in spark.table(TABLE).columns:
+        _props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {TABLE}").collect()}
+        last_row_version = (int(_props[ROWVERSION_PROP]) if _props.get(ROWVERSION_PROP)
+                            else spark.sql(f"SELECT MAX(row_version) FROM {TABLE}").first()[0])
+    print(f"Target table exists, incremental MERGE. Watermark entry_no={last_entry_no}, "
+          f"row_version={last_row_version}")
 else:
     last_entry_no = 0
     print("Target table does not exist, full initial load.")
+
+# NAV edits posted ledger rows in place (Correct Dimensions moves an issue to another department /
+# process center / project; applications change Remaining Quantity). The entry_no watermark never
+# sees those, so the SQL Server rowversion ([timestamp]) is kept as row_version and rows changed
+# since the last run are re-read too. Until the table has row_version, every row is re-read once.
+resync_all = table_exists and (RESYNC_MODE == "1" or (RESYNC_MODE == "auto" and last_row_version is None))
+if resync_all:
+    print("Resync: re-reading every ledger row once (no row_version in the table yet, or RESYNC_ALL=1)")
 
 # --- 4. source: incremental ledger (fact) ---------------------------------------------------
 ledger_select = """
@@ -155,14 +191,28 @@ ledger_select = """
         ile.[Requisition Batch Name]   AS requisition_batch_name,
         ile.[Part Number]              AS part_number,
         ile.[Biometric Id]             AS biometric_id,
-        prh.[Order No_]                AS purchase_order_no
+        prh.[Order No_]                AS purchase_order_no,
+        CAST(ile.[timestamp] AS BIGINT) AS row_version
     FROM [dbo].[ANRML$Item Ledger Entry] ile
     LEFT JOIN [dbo].[ANRML$Purch_ Rcpt_ Header] prh
         ON prh.[No_] = ile.[Document No_]
 """
-ledger_query = f"({ledger_select} WHERE ile.[Entry No_] > {last_entry_no}) t"
+if resync_all or not table_exists:
+    ledger_query = f"({ledger_select}) t"
+elif last_row_version is not None:
+    ledger_query = (f"({ledger_select} WHERE ile.[Entry No_] > {last_entry_no} "
+                    f"OR CAST(ile.[timestamp] AS BIGINT) > {int(last_row_version)}) t")
+else:  # RESYNC_ALL=0 on a table without row_version: new entries only (old behaviour)
+    ledger_query = f"({ledger_select} WHERE ile.[Entry No_] > {last_entry_no}) t"
 
-if table_exists:
+# Rowversion low-water mark BEFORE the read: everything committed up to it is in this batch; a row
+# changed while the job runs gets a higher rowversion and is picked up by the next run.
+read_row_version = int(spark.read.jdbc(
+    url=jdbc_url, table="(SELECT CAST(MIN_ACTIVE_ROWVERSION() AS BIGINT) - 1 AS rv) v", properties=jdbc_props,
+).first()["rv"])
+print(f"Rowversion watermark for this run: {read_row_version}")
+
+if table_exists and not resync_all:
     # Incremental batch: small, one JDBC connection is enough.
     ledger_df = spark.read.jdbc(url=jdbc_url, table=ledger_query, properties=jdbc_props)
 else:
@@ -183,7 +233,8 @@ else:
 
 # Read SQL Server once; the checks, the count and the write all reuse this. The full load is
 # cached on local disk (not memory), so a small executor is enough for it.
-ledger_df = ledger_df.persist(StorageLevel.MEMORY_AND_DISK if table_exists else StorageLevel.DISK_ONLY)
+ledger_df = ledger_df.persist(StorageLevel.MEMORY_AND_DISK if table_exists and not resync_all
+                              else StorageLevel.DISK_ONLY)
 
 # --- 5. UTC -> WAT, only on columns with a real time of day this run (one pass) --------------
 present = [c for c in TIMESTAMP_COLS if c in ledger_df.columns]
@@ -273,6 +324,9 @@ failed = []
 if dims_rows != dims_sets:
     failed.append(f"dimension rows not unique per dimension_set_id ({dims_rows} rows, {dims_sets} ids)")
 final_count = final_df.count() if row_count else 0
+distinct_entries = ledger_df.select("entry_no").distinct().count() if row_count else 0
+if distinct_entries != row_count:
+    failed.append(f"entry_no not unique in the batch ({row_count:,} rows, {distinct_entries:,} entry_no)")
 if final_count != row_count:
     failed.append(f"joins changed the row count ({row_count:,} ledger rows -> {final_count:,})")
 print(f"Batch: {row_count:,} ledger rows; dimension sets with {'/'.join(EXTRA_DIMS)}: {dims_sets:,}")
@@ -347,8 +401,9 @@ if not table_exists:
             .tableProperty("format-version", "2")
             .tableProperty("write.parquet.compression-codec", "zstd")
             .tableProperty("write.distribution-mode", "hash")
-            .tableProperty("comment", "NAV Item Ledger Entry + item/process-center/heavy-equipment/vehicle dims (bronze)")
+            .tableProperty("comment", "NAV Item Ledger Entry + item/process-center/heavy-equipment/vehicle/project-approval dims (bronze)")
             .tableProperty(BACKFILL_PROP, DIMS_VERSION)  # rows are complete, no backfill needed
+            .tableProperty(ROWVERSION_PROP, str(read_row_version))
         )
         for k, v in COMMIT_TAGS.items():
             writer = writer.option(k, v)
@@ -370,6 +425,13 @@ else:
 
     props = table_props()
     do_backfill = BACKFILL_MODE == "1" or (BACKFILL_MODE == "auto" and props.get(BACKFILL_PROP) != DIMS_VERSION)
+    if resync_all and do_backfill:
+        # every row is re-read with its current dimensions below, a separate backfill would rewrite twice
+        print(f"Backfill folded into the resync ({BACKFILL_PROP} -> {DIMS_VERSION} after the merge)")
+        do_backfill = False
+        mark_dims_after_merge = True
+    else:
+        mark_dims_after_merge = False
     dims_df.createOrReplaceTempView("nav_dims")
     if do_backfill:
         if add:  # columns not there yet: every row with a matching dimension set gets filled
@@ -416,6 +478,10 @@ else:
         if row_count == 0:
             print("No new records in SQL Server. Nothing to merge.")
         else:
+            if resync_all:
+                before = last_snapshot()
+                print(f"Resync: snapshot before = {before} (rollback: CALL "
+                      f"{CATALOG}.system.rollback_to_snapshot('nav_raw_data.raw_data', {before}))")
             align(final_df, spark.table(TABLE).schema).createOrReplaceTempView("incremental_batch")
             # Iceberg MERGE (row-level, copy-on-write). The batch now has exactly the table's columns.
             spark.sql(f"""
@@ -426,6 +492,9 @@ else:
                 WHEN NOT MATCHED THEN INSERT *
             """)
             print(f"Merge complete: {row_count:,} records upserted into {TABLE}")
+            if mark_dims_after_merge:
+                spark.sql(f"ALTER TABLE {TABLE} SET TBLPROPERTIES ('{BACKFILL_PROP}' = '{DIMS_VERSION}')")
+        spark.sql(f"ALTER TABLE {TABLE} SET TBLPROPERTIES ('{ROWVERSION_PROP}' = '{read_row_version}')")
 
 ledger_df.unpersist()
 dims_df.unpersist()
